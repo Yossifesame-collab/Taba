@@ -3,12 +3,15 @@ import {
   AlertTriangle,
   ArrowUpLeft,
   Bell,
+  BellRing,
   Check,
   CheckCheck,
   Clock,
+  MessageSquareHeart,
   MessageSquareWarning,
   Package,
   RefreshCw,
+  SearchX,
   ShoppingBag,
   Tag,
   X,
@@ -17,13 +20,16 @@ import { useTaba } from '../../context/TabaContext';
 import { NotificationCategory } from '../../types/taba';
 
 interface AdminNotificationsProps {
-  onNavigateSection: (section: string) => void;
+  onNavigateSection: (section: string, entityId?: string) => void;
 }
 
 const CATEGORY_LABELS: Array<{ id: 'all' | NotificationCategory; label: string }> = [
   { id: 'all', label: 'الكل' },
   { id: 'new_order', label: 'طلبات جديدة' },
   { id: 'delayed_order', label: 'طلبات متأخرة' },
+  { id: 'new_missing_request', label: 'منتجات ناقصة' },
+  { id: 'new_stock_alert', label: 'تنبيهات توفر' },
+  { id: 'new_site_feedback', label: 'تقييمات الموقع' },
   { id: 'new_return', label: 'مرتجعات واستبدال' },
   { id: 'new_complaint', label: 'شكاوى ومقترحات' },
   { id: 'low_stock', label: 'نواقص المخزون' },
@@ -62,6 +68,12 @@ export const AdminNotifications: React.FC<AdminNotificationsProps> = ({ onNaviga
         return <ShoppingBag className="w-4 h-4 text-[#1D4ED8]" />;
       case 'delayed_order':
         return <Clock className="w-4 h-4 text-[#DC2626]" />;
+      case 'new_missing_request':
+        return <SearchX className="w-4 h-4 text-[#d9273e]" />;
+      case 'new_stock_alert':
+        return <BellRing className="w-4 h-4 text-emerald-700" />;
+      case 'new_site_feedback':
+        return <MessageSquareHeart className="w-4 h-4 text-[#168b53]" />;
       case 'new_complaint':
         return <MessageSquareWarning className="w-4 h-4 text-amber-600" />;
       case 'new_return':
@@ -101,8 +113,10 @@ export const AdminNotifications: React.FC<AdminNotificationsProps> = ({ onNaviga
         </div>
       </div>
 
-      {/* SLA Setting for Delayed Orders (Owner & Manager) */}
-      {(currentStaff?.role === 'owner' || currentStaff?.permissions.manageOrders) && (
+      {/* SLA Setting for Delayed Orders (Owner or Delivery/Homepage Settings Staff) */}
+      {(currentStaff?.role === 'owner' ||
+        currentStaff?.permissions.manageDelivery ||
+        currentStaff?.permissions.manageHomepage) && (
         <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-2.5 text-xs sm:text-sm">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -218,7 +232,7 @@ export const AdminNotifications: React.FC<AdminNotificationsProps> = ({ onNaviga
                     type="button"
                     onClick={() => {
                       markNotificationRead(n.id);
-                      onNavigateSection(n.targetSection);
+                      onNavigateSection(n.targetSection, n.targetEntityId);
                     }}
                     className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold cursor-pointer"
                   >

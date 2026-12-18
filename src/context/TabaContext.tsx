@@ -1,5 +1,14 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  signInWithEmailAndPassword,
+  signOut,
+  updatePassword,
+} from 'firebase/auth';
 import {
   collection,
   deleteDoc,
@@ -10,10 +19,12 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  WriteBatch,
   writeBatch,
 } from 'firebase/firestore';
 import {
@@ -28,10 +39,12 @@ import {
 } from '../data/tabaSeed';
 import {
   auth,
-  BOOTSTRAPPED_OWNER_EMAIL,
+  classifyFirebaseError,
+  createStaffAuthCredential,
   db,
-  googleProvider,
+  getDocWithRetry,
   handleFirestoreError,
+  isTransientFirestoreOfflineError,
   OperationType,
   testConnection,
 } from '../firebase';
@@ -47,30 +60,69 @@ import {
   Coupon,
   DeliveryZone,
   FaqItem,
+  MissingProductMode,
+  MissingProductRequest,
+  MissingProductStatus,
   Order,
   OrderItem,
   OrderStatus,
+  OrderStatusAlert,
+  PriceStockLogEntry,
   Product,
+  ProductPriceEntry,
   ProductReview,
   ProductVisualKind,
   ReturnedProductEntry,
   ReturnRequest,
   ReturnRequestStatus,
+  SavedOrderAccess,
+  SiteExperienceFeedback,
+  SiteThemeConfig,
   StaffPermissions,
   StaffRole,
   StaffUser,
+  StockAlertSubscription,
   StoreSettings,
 } from '../types/taba';
+import {
+  deriveKeylessOrderTrackingKey,
+  deriveOrderActionChainTip,
+  deriveOrderActionProof,
+  deriveOrderTrackingKey,
+  generateOrderTrackingSecret,
+  KEYLESS_TRACKING_SEED,
+  normalizeTrackingSecret,
+} from '../utils/crypto';
+import { sanitizeImageForFirestore, validateProductMediaSize } from '../utils/imageProcessor';
+import {
+  mergeSettingsWithDefaults,
+  normalizeBannerCopy,
+  planCatalogMigration,
+  stripUndefined,
+  verifyBackupPayload,
+} from '../utils/catalogMigration';
+import { recordAppError } from '../utils/errorMonitor';
 
 const CART_STORAGE_KEY = 'taba_cart_v1';
 const FAV_STORAGE_KEY = 'taba_favorites_v1';
 const MY_ORDERS_STORAGE_KEY = 'taba_my_orders_v1';
+const MY_ORDER_STATUS_KEY = 'taba_order_status_snapshots_v1';
+const BANNERS_CACHE_KEY = 'taba_banners_cache_v1';
+const SETTINGS_CACHE_KEY = 'taba_settings_cache_v1';
+const CATALOG_CACHE_KEY = 'taba_catalog_cache_v2';
+const CATALOG_TTL_MS = 3 * 60 * 1000;
+const CATALOG_SEEDED_KEY = 'taba_catalog_seeded_v1';
+const LAST_AUTO_BACKUP_KEY = 'taba_last_auto_backup_at_v1';
+const PRE_RESTORE_LOCAL_KEY = 'taba_pre_restore_rollback_v1';
 
 export type BackupRestoreScope = 'all' | 'products' | 'orders' | 'settings';
 
 export interface CartEntry {
   productId: string;
   quantity: number;
+  selectedColor?: string;
+  selectedSize?: string;
+  unitPriceDelta?: number;
 }
 
 interface PersistedState {
@@ -87,6 +139,10 @@ interface PersistedState {
   settings: StoreSettings;
   auditLog: AuditLogEntry[];
   staffUsers: StaffUser[];
+  missingProductRequests: MissingProductRequest[];
+  stockAlerts: StockAlertSubscription[];
+  siteFeedback: SiteExperienceFeedback[];
+  priceStockLogs: PriceStockLogEntry[];
   cart: CartEntry[];
   favorites: string[];
   readNotificationIds: string[];
@@ -99,22 +155,40 @@ interface TabaContextValue extends PersistedState {
   currentStaff: StaffUser | null;
   authReady: boolean;
   authError: string | null;
+  ownerClaimed: boolean | null;
+  primaryOwnerUid: string | null;
   isCloudLoading: boolean;
+  isBannersReady: boolean;
+  refreshStorefrontCatalog: (force?: boolean) => Promise<void>;
   notifications: AdminNotification[];
   unreadNotificationsCount: number;
   backupSnapshots: BackupSnapshot[];
-  loginWithGoogle: () => Promise<{ ok: boolean; error?: string }>;
-  loginStaff: (
+  orderStatusAlerts: OrderStatusAlert[];
+  dismissOrderStatusAlert: (alertId: string) => void;
+  refreshSavedOrdersStatus: () => Promise<void>;
+  loginWithCredentials: (
     username: string,
     password: string
-  ) => Promise<{ ok: boolean; error?: string; mustChangePassword?: boolean }>;
-  loginDemoRole: (role: StaffRole) => Promise<void>;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  bootstrapOwnerAccount: (payload: {
+    name: string;
+    username: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   logoutStaff: () => void;
-  changeOwnPassword: (newPassword: string) => Promise<void>;
   // Cart & Favorites
-  addToCart: (productId: string, qty?: number) => void;
-  updateCartQty: (productId: string, qty: number) => void;
-  removeFromCart: (productId: string) => void;
+  addToCart: (
+    productId: string,
+    qty?: number,
+    variant?: { selectedColor?: string; selectedSize?: string; unitPriceDelta?: number }
+  ) => void;
+  updateCartQty: (
+    productId: string,
+    qty: number,
+    selectedColor?: string,
+    selectedSize?: string
+  ) => void;
+  removeFromCart: (productId: string, selectedColor?: string, selectedSize?: string) => void;
   clearCart: () => void;
   toggleFavorite: (productId: string) => void;
   clearFavorites: () => void;
@@ -143,11 +217,16 @@ interface TabaContextValue extends PersistedState {
     notes: string;
     couponCode?: string;
     idempotencyKey: string;
-  }) => Promise<{ ok: boolean; order?: Order; error?: string }>;
-  fetchOrderTracking: (orderNumber: string, phone: string) => Promise<Order | null>;
+  }) => Promise<{ ok: boolean; order?: Order; trackingSecret?: string; error?: string }>;
+  fetchOrderTracking: (
+    orderNumber: string,
+    phone: string,
+    customerSecret?: string
+  ) => Promise<Order | null>;
   fetchOrdersByPhone: (phone: string) => Promise<Order[]>;
   trackOrderPrivate: (orderNumber: string, phone: string) => Order | null;
   getOrdersByPhone: (phone: string) => Order[];
+  hasSavedOrderSecret: (orderNumber: string, phone: string) => boolean;
   customerEditOrder: (
     orderId: string,
     phone: string,
@@ -156,18 +235,21 @@ interface TabaContextValue extends PersistedState {
       landmark: string;
       notes: string;
       items: Array<{ productId: string; quantity: number }>;
-    }
+    },
+    customerSecret?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   customerCancelOrder: (
     orderId: string,
     phone: string,
-    reason: string
+    reason: string,
+    customerSecret?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   customerRespondSubstitute: (
     orderId: string,
     productId: string,
-    decision: 'accepted' | 'rejected'
-  ) => void;
+    decision: 'accepted' | 'rejected',
+    customerSecret?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   submitProductReview: (payload: {
     productId: string;
     customerName: string;
@@ -203,8 +285,10 @@ interface TabaContextValue extends PersistedState {
       priceReviewedByStaff?: boolean;
       customerApprovedTotal?: boolean;
       cancellationReason?: string;
+      items?: OrderItem[];
+      deliveryFee?: number;
     }
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateOrderItemsAndFeeByStaff: (
     orderId: string,
     updates: {
@@ -212,53 +296,103 @@ interface TabaContextValue extends PersistedState {
       deliveryFee: number;
       notes?: string;
     }
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
   proposeSubstituteItem: (
     orderId: string,
     targetProductId: string,
     substituteProductId: string,
     note: string
-  ) => void;
-  saveProduct: (product: Omit<Product, 'id' | 'createdAt' | 'requestCount'> & { id?: string }) => void;
-  deleteProduct: (productId: string) => void;
-  addCategory: (name: string, iconKey?: ProductVisualKind) => void;
-  renameCategory: (categoryId: string, newName: string) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  saveProduct: (
+    product: Omit<Product, 'id' | 'createdAt' | 'requestCount'> & { id?: string }
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteProduct: (productId: string) => Promise<{ ok: boolean; error?: string }>;
+  submitMissingProductRequest: (payload: {
+    productName: string;
+    mode: MissingProductMode;
+    unitOrSize?: string;
+    customerName?: string;
+    customerPhone?: string;
+    notes: string;
+    imageUrl?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  updateMissingProductStatus: (
+    requestId: string,
+    status: MissingProductStatus,
+    adminReply?: string,
+    linkedProductId?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteMissingProductRequest: (requestId: string) => Promise<void>;
+  submitStockAlert: (payload: {
+    productId: string;
+    productName: string;
+    customerName: string;
+    customerPhone: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  updateStockAlertStatus: (alertId: string, status: 'pending' | 'notified') => Promise<void>;
+  submitSiteFeedback: (payload: {
+    customerName: string;
+    customerPhone?: string;
+    rating: number;
+    easeOfUseRating: number;
+    comment: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  markSiteFeedbackReviewed: (feedbackId: string, adminNote?: string) => Promise<void>;
+  addCategory: (
+    name: string,
+    iconKey?: ProductVisualKind
+  ) => Promise<{ ok: boolean; error?: string }>;
+  renameCategory: (
+    categoryId: string,
+    newName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateCategoryDetails: (
     categoryId: string,
     updates: { name?: string; iconKey?: ProductVisualKind }
-  ) => void;
-  moveCategory: (categoryId: string, direction: 'up' | 'down') => void;
-  deleteCategory: (categoryId: string) => void;
-  saveBanner: (banner: Banner) => void;
-  addBanner: (banner: Omit<Banner, 'id' | 'sortOrder'>) => void;
-  deleteBanner: (bannerId: string) => void;
-  moveBanner: (bannerId: string, direction: 'up' | 'down') => void;
-  renewBannerOfferThreeDays: (bannerId: string) => void;
-  renewProductOfferThreeDays: (productId: string) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  moveCategory: (
+    categoryId: string,
+    direction: 'up' | 'down'
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteCategory: (categoryId: string) => Promise<{ ok: boolean; error?: string }>;
+  saveBanner: (banner: Banner) => Promise<{ ok: boolean; error?: string }>;
+  addBanner: (
+    banner: Omit<Banner, 'id' | 'sortOrder'>
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteBanner: (bannerId: string) => Promise<{ ok: boolean; error?: string }>;
+  moveBanner: (
+    bannerId: string,
+    direction: 'up' | 'down'
+  ) => Promise<{ ok: boolean; error?: string }>;
+  renewBannerOfferThreeDays: (bannerId: string) => Promise<{ ok: boolean; error?: string }>;
+  renewProductOfferThreeDays: (productId: string) => Promise<{ ok: boolean; error?: string }>;
   applyBulkOffer: (payload: {
     productIds: string[];
     startsAt: string;
     expiresAt: string;
     active: boolean;
-  }) => void;
-  saveCoupon: (coupon: Coupon) => void;
-  deleteCoupon: (couponId: string) => void;
-  saveZone: (zone: DeliveryZone) => void;
-  deleteZone: (zoneId: string) => void;
-  updateSettings: (partial: Partial<StoreSettings>) => void;
-  saveFaq: (faq: FaqItem) => void;
-  deleteFaq: (faqId: string) => void;
-  moderateReview: (reviewId: string, decision: 'approved' | 'rejected') => void;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  saveCoupon: (coupon: Coupon) => Promise<{ ok: boolean; error?: string }>;
+  deleteCoupon: (couponId: string) => Promise<{ ok: boolean; error?: string }>;
+  saveZone: (zone: DeliveryZone) => Promise<{ ok: boolean; error?: string }>;
+  deleteZone: (zoneId: string) => Promise<{ ok: boolean; error?: string }>;
+  updateSettings: (partial: Partial<StoreSettings>) => Promise<{ ok: boolean; error?: string }>;
+  saveFaq: (faq: FaqItem) => Promise<{ ok: boolean; error?: string }>;
+  deleteFaq: (faqId: string) => Promise<{ ok: boolean; error?: string }>;
+  moderateReview: (
+    reviewId: string,
+    decision: 'approved' | 'rejected'
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateComplaintStatus: (
     complaintId: string,
     status: ComplaintSuggestion['status'],
     adminReply?: string
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateReturnRequestStatus: (
     requestId: string,
     status: ReturnRequestStatus,
     adminNote?: string
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
   updateReturnRequestDetails: (
     requestId: string,
     updates: {
@@ -268,7 +402,7 @@ interface TabaContextValue extends PersistedState {
       adminNote?: string;
       returnedItems?: ReturnedProductEntry[];
     }
-  ) => void;
+  ) => Promise<{ ok: boolean; error?: string }>;
   createStaffReturnRequest: (payload: {
     orderNumber: string;
     customerName: string;
@@ -279,48 +413,59 @@ interface TabaContextValue extends PersistedState {
     assignedStaffId?: string;
     adminNote?: string;
   }) => ReturnRequest;
-  restockReturnedItem: (requestId: string, itemIndex: number) => { ok: boolean; message: string };
+  restockReturnedItem: (
+    requestId: string,
+    itemIndex: number
+  ) => Promise<{ ok: boolean; message: string }>;
   markNotificationRead: (notificationId: string) => void;
   markAllNotificationsRead: () => void;
   dismissNotification: (notificationId: string) => void;
   createStaffAccount: (payload: {
     name: string;
     username: string;
-    email?: string;
+    password: string;
     role: StaffRole;
-    password?: string;
-    mustChangePassword?: boolean;
     permissions: StaffPermissions;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; error?: string; username?: string }>;
   updateStaffAccount: (
     staffId: string,
     updates: {
       name?: string;
-      username?: string;
       role?: StaffRole;
       isActive?: boolean;
       permissions?: StaffPermissions;
-      password?: string;
-      mustChangePassword?: boolean;
     }
   ) => Promise<{ ok: boolean; error?: string }>;
-  deleteStaffAccount: (staffId: string) => { ok: boolean; error?: string };
+  resetStaffPassword: (
+    staffId: string,
+    newPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  changeOwnPassword: (
+    currentPassword: string,
+    newPassword: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  removeOwnOwnerAccount: (
+    currentPassword: string,
+    successorOwnerId?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  deleteStaffAccount: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
   updateOwnProfile: (payload: {
     name: string;
-    username: string;
-    newPassword?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   exportJsonBackup: () => string;
   verifyBackupJson: (jsonString: string) => BackupVerificationReport;
   importJsonBackup: (
     jsonString: string,
     scope?: BackupRestoreScope
-  ) => { ok: boolean; error?: string };
-  createBackupSnapshot: (label?: string, kind?: 'auto' | 'manual') => BackupSnapshot;
+  ) => Promise<{ ok: boolean; error?: string }>;
+  createBackupSnapshot: (
+    label?: string,
+    kind?: 'auto' | 'manual'
+  ) => Promise<{ ok: boolean; snapshot?: BackupSnapshot; error?: string }>;
   restoreFromSnapshot: (
     snapshotId: string,
     scope?: BackupRestoreScope
-  ) => { ok: boolean; error?: string };
+  ) => Promise<{ ok: boolean; error?: string }>;
   deleteBackupSnapshot: (snapshotId: string) => void;
   resetDemoWorkspace: () => void;
 }
@@ -340,46 +485,7 @@ const OWNER_PERMS: StaffPermissions = {
   viewAuditLog: true,
 };
 
-function stripUndefined<T>(value: T): T {
-  if (Array.isArray(value)) {
-    return value.map((item) => stripUndefined(item)) as unknown as T;
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) {
-        out[k] = stripUndefined(v);
-      }
-    }
-    return out as T;
-  }
-  return value;
-}
-
-function mergeSettingsWithDefaults(raw?: Partial<StoreSettings> | null): StoreSettings {
-  if (!raw) return INITIAL_SETTINGS;
-  return {
-    ...INITIAL_SETTINGS,
-    ...raw,
-    brandLogoUrl: raw.brandLogoUrl || INITIAL_SETTINGS.brandLogoUrl,
-    socialLinks: {
-      ...INITIAL_SETTINGS.socialLinks,
-      ...(raw.socialLinks ?? {}),
-    },
-    theme: {
-      ...INITIAL_SETTINGS.theme,
-      ...(raw.theme ?? {}),
-    },
-    copy: {
-      ...INITIAL_SETTINGS.copy,
-      ...(raw.copy ?? {}),
-    },
-    homeSectionOrder:
-      raw.homeSectionOrder && raw.homeSectionOrder.length === 3
-        ? raw.homeSectionOrder
-        : INITIAL_SETTINGS.homeSectionOrder,
-  };
-}
+// Shared pure helpers (stripUndefined, upgradeAnniversary18To19, normalizeBannerCopy, mergeSettingsWithDefaults) live in ../utils/catalogMigration.ts
 
 function loadLocalArray<T>(key: string): T[] {
   try {
@@ -394,9 +500,307 @@ function loadLocalArray<T>(key: string): T[] {
   return [];
 }
 
-function sanitizeImageForFirestore(url?: string): string | undefined {
-  if (!url) return undefined;
-  return url.length <= 590000 ? url : undefined;
+function loadCachedBanners(): Banner[] | null {
+  try {
+    const raw = localStorage.getItem(BANNERS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.map((b) => normalizeBannerCopy(b as Banner));
+    }
+  } catch {
+    // Ignore cache read error
+  }
+  return null;
+}
+
+function saveCachedBanners(list: Banner[]): void {
+  try {
+    localStorage.setItem(BANNERS_CACHE_KEY, JSON.stringify(list));
+  } catch {
+    try {
+      // Fallback: cache banners without inline base64 blobs if storage quota is tight
+      const compact = list.map((b) =>
+        b.imageUrl && b.imageUrl.startsWith('data:') ? { ...b, imageUrl: undefined } : b
+      );
+      localStorage.setItem(BANNERS_CACHE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+function loadCachedSettings(): StoreSettings | null {
+  try {
+    const raw = localStorage.getItem(SETTINGS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoreSettings>;
+    if (parsed && typeof parsed === 'object') {
+      return mergeSettingsWithDefaults(parsed);
+    }
+  } catch {
+    // Ignore cache read error
+  }
+  return null;
+}
+
+function saveCachedSettings(next: StoreSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(next));
+  } catch {
+    try {
+      const compact: StoreSettings =
+        next.brandLogoUrl && next.brandLogoUrl.startsWith('data:')
+          ? { ...next, brandLogoUrl: INITIAL_SETTINGS.brandLogoUrl }
+          : next;
+      localStorage.setItem(SETTINGS_CACHE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+interface CachedStoreCatalog {
+  categories: Category[];
+  products: Product[];
+  banners: Banner[];
+  zones: DeliveryZone[];
+  faqs: FaqItem[];
+  reviews: ProductReview[];
+  settings: StoreSettings;
+  catalogUpdatedAt?: string;
+  syncedAt: number;
+}
+
+function loadCachedCatalog(): CachedStoreCatalog | null {
+  try {
+    const raw = localStorage.getItem(CATALOG_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedStoreCatalog>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.categories) || !Array.isArray(parsed.products)) return null;
+    return {
+      categories: parsed.categories,
+      products: parsed.products,
+      banners: Array.isArray(parsed.banners)
+        ? parsed.banners.map((b) => normalizeBannerCopy(b as Banner))
+        : [],
+      zones: Array.isArray(parsed.zones) ? parsed.zones : [],
+      faqs: Array.isArray(parsed.faqs) ? parsed.faqs : [],
+      reviews: Array.isArray(parsed.reviews) ? parsed.reviews : [],
+      settings: mergeSettingsWithDefaults(parsed.settings),
+      catalogUpdatedAt: parsed.catalogUpdatedAt,
+      syncedAt: typeof parsed.syncedAt === 'number' ? parsed.syncedAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedCatalog(catalog: CachedStoreCatalog): void {
+  try {
+    localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(catalog));
+  } catch {
+    try {
+      const compact: CachedStoreCatalog = {
+        ...catalog,
+        products: catalog.products.map((p) =>
+          p.imageUrl?.startsWith('data:') || (p.galleryImages && p.galleryImages.length > 0)
+            ? {
+                ...p,
+                imageUrl: p.imageUrl?.startsWith('data:') ? undefined : p.imageUrl,
+                galleryImages: p.galleryImages?.filter((g) => !g.startsWith('data:')),
+              }
+            : p
+        ),
+        banners: catalog.banners.map((b) =>
+          b.imageUrl?.startsWith('data:') ? { ...b, imageUrl: undefined } : b
+        ),
+        settings:
+          catalog.settings.brandLogoUrl?.startsWith('data:')
+            ? { ...catalog.settings, brandLogoUrl: INITIAL_SETTINGS.brandLogoUrl }
+            : catalog.settings,
+      };
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+}
+
+// sanitizeImageForFirestore imported from ../utils/imageProcessor
+
+function getUtf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function computeProductAvailability(qty: number, threshold: number): Product['availability'] {
+  if (qty <= 0) return 'غير متوفر';
+  if (qty <= threshold) return 'كمية محدودة';
+  return 'متوفر';
+}
+
+function normalizeStaffUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+function isValidStaffUsername(username: string): boolean {
+  return /^[a-z0-9_.-]{3,40}$/.test(username);
+}
+
+function buildStaffAuthAlias(username: string, version: number): string {
+  const rand = Math.random().toString(36).replace(/[^a-z0-9]/g, '').slice(0, 5) || 'k9m2a';
+  return `${username}.v${version}_${rand}@taba-staff.firebaseapp.com`;
+}
+
+function mapFirebaseAuthError(err: unknown): string {
+  const classified = classifyFirebaseError(err);
+  if (classified.reason !== 'unknown') {
+    return classified.messageAr;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('auth/weak-password')) {
+    return 'كلمة المرور ضعيفة جدًا؛ يجب أن تتكون من 8 أحرف على الأقل.';
+  }
+  return classified.messageAr;
+}
+
+async function commitBatchedOps(ops: Array<(batch: WriteBatch) => void>): Promise<void> {
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < ops.length; i += CHUNK_SIZE) {
+    const batch = writeBatch(db);
+    const slice = ops.slice(i, i + CHUNK_SIZE);
+    for (const apply of slice) {
+      apply(batch);
+    }
+    await batch.commit();
+  }
+}
+
+function saveOrderAccessLocal(orderNumber: string, phone: string, trackingSecret?: string) {
+  try {
+    const numClean = orderNumber.trim().toUpperCase();
+    const phoneClean = phone.replace(/[^0-9]/g, '');
+    if (!numClean || !phoneClean) return;
+    const prev = loadLocalArray<SavedOrderAccess>(MY_ORDERS_STORAGE_KEY).filter(
+      (x) => typeof x?.orderNumber === 'string' && typeof x?.phone === 'string'
+    );
+    const existing = prev.find(
+      (x) =>
+        x.orderNumber.toUpperCase() === numClean &&
+        x.phone.replace(/[^0-9]/g, '') === phoneClean
+    );
+    const merged: SavedOrderAccess = {
+      orderNumber: numClean,
+      phone: phoneClean,
+      trackingSecret: trackingSecret ?? existing?.trackingSecret,
+    };
+    const next = [
+      merged,
+      ...prev.filter(
+        (x) =>
+          !(
+            x.orderNumber.toUpperCase() === numClean &&
+            x.phone.replace(/[^0-9]/g, '') === phoneClean
+          )
+      ),
+    ].slice(0, 30);
+    localStorage.setItem(MY_ORDERS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function getSavedOrderSecret(orderNumber: string, phone: string): string | undefined {
+  const numClean = orderNumber.trim().toUpperCase();
+  const phoneClean = phone.replace(/[^0-9]/g, '');
+  const list = loadLocalArray<SavedOrderAccess>(MY_ORDERS_STORAGE_KEY);
+  const found = list.find(
+    (x) =>
+      typeof x?.orderNumber === 'string' &&
+      typeof x?.phone === 'string' &&
+      x.orderNumber.toUpperCase() === numClean &&
+      x.phone.replace(/[^0-9]/g, '') === phoneClean
+  )?.trackingSecret;
+  return typeof found === 'string' && found.trim().length > 0 ? found : undefined;
+}
+
+function loadOrderStatusMap(): Record<string, OrderStatus> {
+  try {
+    const raw = localStorage.getItem(MY_ORDER_STATUS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, OrderStatus>;
+      }
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return {};
+}
+
+function saveOrderStatusSnapshot(orderNumber: string, status: OrderStatus) {
+  try {
+    const map = loadOrderStatusMap();
+    map[orderNumber.trim().toUpperCase()] = status;
+    localStorage.setItem(MY_ORDER_STATUS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage write failure
+  }
+}
+
+function normalizePhoneDigits(raw: string): string {
+  return raw
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/\s+/g, '');
+}
+
+const SUBMITTED_IDEM_STORAGE_KEY = 'taba_submitted_idem_v1';
+const ORDER_SUBMIT_LOCK_KEY = 'taba_order_submit_lock_v1';
+
+interface SubmittedIdemEntry {
+  key: string;
+  fingerprint: string;
+  order: Order;
+  trackingSecret?: string;
+  savedAt: number;
+}
+
+function loadSubmittedIdemEntries(): SubmittedIdemEntry[] {
+  try {
+    const raw = localStorage.getItem(SUBMITTED_IDEM_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+    return parsed.filter(
+      (item): item is SubmittedIdemEntry =>
+        Boolean(item && typeof item.key === 'string' && typeof item.savedAt === 'number' && item.savedAt > cutoff && item.order)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveSubmittedIdemEntry(entry: SubmittedIdemEntry): void {
+  try {
+    const prev = loadSubmittedIdemEntries().filter((x) => x.key !== entry.key);
+    localStorage.setItem(SUBMITTED_IDEM_STORAGE_KEY, JSON.stringify([entry, ...prev].slice(0, 20)));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+function normalizeMissingProductName(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ');
 }
 
 function buildTrackingPayload(order: Order) {
@@ -421,6 +825,10 @@ function buildTrackingPayload(order: Order) {
     items: order.items,
     history: order.history,
     createdAt: order.createdAt,
+    trackingKey: order.trackingKey,
+    actionAuthHash: order.actionAuthHash,
+    customerActionCount: order.customerActionCount ?? 0,
+    lastCustomerActionId: order.lastCustomerActionId,
     updatedAt: serverTimestamp(),
   });
 }
@@ -442,22 +850,76 @@ function buildReturnTrackingPayload(req: ReturnRequest) {
 }
 
 export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [categories, setCategories] = useState<Category[]>(INITIAL_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(INITIAL_PRODUCTS);
-  const [banners, setBanners] = useState<Banner[]>(INITIAL_BANNERS);
-  const [zones, setZones] = useState<DeliveryZone[]>(INITIAL_ZONES);
+  const initialCachedCatalog = useMemo(() => loadCachedCatalog(), []);
+  const initialCachedBanners = useMemo(() => loadCachedBanners(), []);
+  const initialCachedSettings = useMemo(() => loadCachedSettings(), []);
+
+  const [categories, setCategories] = useState<Category[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.categories.length > 0
+        ? initialCachedCatalog.categories
+        : INITIAL_CATEGORIES
+  );
+  const [rawProducts, setRawProducts] = useState<Product[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.products.length > 0
+        ? initialCachedCatalog.products
+        : INITIAL_PRODUCTS
+  );
+  const [privatePricingMap, setPrivatePricingMap] = useState<Record<string, number>>({});
+  const [banners, setBanners] = useState<Banner[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.banners.length > 0
+        ? initialCachedCatalog.banners
+        : initialCachedBanners ?? INITIAL_BANNERS.map(normalizeBannerCopy)
+  );
+  const [zones, setZones] = useState<DeliveryZone[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.zones.length > 0
+        ? initialCachedCatalog.zones
+        : INITIAL_ZONES
+  );
   const [coupons, setCoupons] = useState<Coupon[]>(INITIAL_COUPONS);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [reviews, setReviews] = useState<ProductReview[]>(INITIAL_REVIEWS);
+  const [reviews, setReviews] = useState<ProductReview[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.reviews.length > 0
+        ? initialCachedCatalog.reviews
+        : INITIAL_REVIEWS
+  );
   const [complaints, setComplaints] = useState<ComplaintSuggestion[]>([]);
   const [returnRequests, setReturnRequests] = useState<ReturnRequest[]>([]);
-  const [faqs, setFaqs] = useState<FaqItem[]>(INITIAL_FAQS);
-  const [settings, setSettings] = useState<StoreSettings>(INITIAL_SETTINGS);
+  const [faqs, setFaqs] = useState<FaqItem[]>(
+    () =>
+      initialCachedCatalog && initialCachedCatalog.faqs.length > 0
+        ? initialCachedCatalog.faqs
+        : INITIAL_FAQS
+  );
+  const [settings, setSettings] = useState<StoreSettings>(
+    () => initialCachedCatalog?.settings ?? initialCachedSettings ?? INITIAL_SETTINGS
+  );
+  const settingsRef = useRef<StoreSettings>(settings);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  const products = useMemo(() => {
+    if (Object.keys(privatePricingMap).length === 0) return rawProducts;
+    return rawProducts.map((p) =>
+      privatePricingMap[p.id] !== undefined ? { ...p, internalPrice: privatePricingMap[p.id] } : p
+    );
+  }, [rawProducts, privatePricingMap]);
+
   const [auditLog, setAuditLog] = useState<AuditLogEntry[]>([]);
   const [staffUsers, setStaffUsers] = useState<StaffUser[]>([]);
+  const [missingProductRequests, setMissingProductRequests] = useState<MissingProductRequest[]>([]);
+  const [stockAlerts, setStockAlerts] = useState<StockAlertSubscription[]>([]);
+  const [siteFeedback, setSiteFeedback] = useState<SiteExperienceFeedback[]>([]);
+  const [priceStockLogs, setPriceStockLogs] = useState<PriceStockLogEntry[]>([]);
   const [backupSnapshots, setBackupSnapshots] = useState<BackupSnapshot[]>([]);
   const [readNotificationIds, setReadNotificationIds] = useState<string[]>([]);
   const [dismissedNotificationIds, setDismissedNotificationIds] = useState<string[]>([]);
+  const [orderStatusAlerts, setOrderStatusAlerts] = useState<OrderStatusAlert[]>([]);
 
   const [cart, setCart] = useState<CartEntry[]>(() => loadLocalArray<CartEntry>(CART_STORAGE_KEY));
   const [favorites, setFavorites] = useState<string[]>(() =>
@@ -479,11 +941,161 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [currentStaff, setCurrentStaff] = useState<StaffUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [isCloudLoading, setIsCloudLoading] = useState(true);
+  const [ownerClaimed, setOwnerClaimed] = useState<boolean | null>(null);
+  const [primaryOwnerUid, setPrimaryOwnerUid] = useState<string | null>(null);
+  const [isCloudLoading, setIsCloudLoading] = useState(() => !initialCachedCatalog);
+  const [isBannersReady, setIsBannersReady] = useState<boolean>(
+    () =>
+      Boolean(
+        (initialCachedCatalog && initialCachedCatalog.banners.length > 0) ||
+          (initialCachedBanners && initialCachedSettings)
+      )
+  );
+  const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+  const isBootstrappingOwnerRef = useRef(false);
+  const isSelfDeletingRef = useRef(false);
+  const hasUpgraded18To19Ref = useRef(false);
+  const storefrontSyncedOnceRef = useRef(false);
+  const settingsDebounceTimerRef = useRef<number | null>(null);
+  const settingsFlushChainRef = useRef<Promise<{ ok: boolean; error?: string }>>(
+    Promise.resolve({ ok: true })
+  );
+  const pendingSettingsWaitersRef = useRef<Array<(res: { ok: boolean; error?: string }) => void>>([]);
+  const pendingSettingsAuditActorRef = useRef<StaffUser | null>(null);
+
+  const persistSnapshotToLocalCatalog = useCallback(
+    (patch: Partial<CachedStoreCatalog>) => {
+      const prev = loadCachedCatalog();
+      const nextSettings = patch.settings ?? prev?.settings ?? settingsRef.current;
+      saveCachedCatalog({
+        categories: patch.categories ?? prev?.categories ?? categories,
+        products: patch.products ?? prev?.products ?? rawProducts,
+        banners: patch.banners ?? prev?.banners ?? banners,
+        zones: patch.zones ?? prev?.zones ?? zones,
+        faqs: patch.faqs ?? prev?.faqs ?? faqs,
+        reviews: patch.reviews ?? prev?.reviews ?? reviews,
+        settings: nextSettings,
+        catalogUpdatedAt: patch.catalogUpdatedAt ?? nextSettings.catalogUpdatedAt ?? prev?.catalogUpdatedAt,
+        syncedAt: patch.syncedAt ?? prev?.syncedAt ?? Date.now(),
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const writeSettingsDocSerialized = useCallback(
+    async (writeAuditActor?: StaffUser | null): Promise<{ ok: boolean; error?: string }> => {
+      const run = settingsFlushChainRef.current.then(async (): Promise<{ ok: boolean; error?: string }> => {
+        const snapshot = stripUndefined(settingsRef.current);
+        try {
+          try {
+            await setDoc(doc(db, 'settings', 'store'), snapshot);
+          } catch (innerErr) {
+            const innerCode = (innerErr as { code?: string })?.code;
+            if (innerCode === 'permission-denied') {
+              const { catalogUpdatedAt: _ignored, ...legacySettings } = snapshot;
+              await setDoc(doc(db, 'settings', 'store'), legacySettings);
+            } else {
+              throw innerErr;
+            }
+          }
+          if (writeAuditActor && auth.currentUser) {
+            const auditId = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            await setDoc(
+              doc(db, 'audit_log', auditId),
+              stripUndefined({
+                id: auditId,
+                actorName: (writeAuditActor.name || 'موظف').slice(0, 120),
+                actorUsername: writeAuditActor.username ? writeAuditActor.username.slice(0, 64) : undefined,
+                actorRole: (writeAuditActor.role || 'staff').slice(0, 40),
+                action: 'تحديث إعدادات المعرض',
+                details: 'تعديل الإعدادات العامة أو وضع الصيانة أو الشكل والنصوص',
+                timestamp: new Date().toISOString(),
+                serverTimestamp: serverTimestamp(),
+                isSecurityEvent: false,
+              })
+            ).catch(() => {});
+          }
+          return { ok: true };
+        } catch (err) {
+          console.error('settings/store serialized write error:', err);
+          const classified = classifyFirebaseError(err);
+          recordAppError({
+            source: 'firestore',
+            code: classified.code,
+            messageAr: 'تعذر حفظ إعدادات المتجر على السحابة',
+            details: err instanceof Error ? err.message : String(err),
+          });
+          return { ok: false, error: classified.messageAr };
+        }
+      });
+      settingsFlushChainRef.current = run.catch(() => ({ ok: false, error: 'تعذر حفظ الإعدادات' }));
+      return run;
+    },
+    []
+  );
+
+  const flushPendingDebouncedSettings = useCallback(async () => {
+    if (settingsDebounceTimerRef.current !== null) {
+      window.clearTimeout(settingsDebounceTimerRef.current);
+      settingsDebounceTimerRef.current = null;
+    }
+    const waiters = pendingSettingsWaitersRef.current;
+    const actor = pendingSettingsAuditActorRef.current;
+    pendingSettingsWaitersRef.current = [];
+    pendingSettingsAuditActorRef.current = null;
+    if (waiters.length === 0 && !actor) {
+      return settingsFlushChainRef.current;
+    }
+    const res = await writeSettingsDocSerialized(actor);
+    waiters.forEach((resolve) => resolve(res));
+    return res;
+  }, [writeSettingsDocSerialized]);
 
   useEffect(() => {
+    const onHiddenFlush = () => {
+      if (document.hidden && pendingSettingsWaitersRef.current.length > 0) {
+        void flushPendingDebouncedSettings();
+      }
+    };
+    document.addEventListener('visibilitychange', onHiddenFlush);
+    return () => {
+      document.removeEventListener('visibilitychange', onHiddenFlush);
+      if (settingsDebounceTimerRef.current !== null) {
+        window.clearTimeout(settingsDebounceTimerRef.current);
+        settingsDebounceTimerRef.current = null;
+      }
+    };
+  }, [flushPendingDebouncedSettings]);
+
+  const touchCatalogUpdatedAt = useCallback(async () => {
+    const actor = currentStaff;
+    if (!actor) return;
+    if (settingsDebounceTimerRef.current !== null) {
+      window.clearTimeout(settingsDebounceTimerRef.current);
+      settingsDebounceTimerRef.current = null;
+    }
+    const nowIso = new Date().toISOString();
+    const nextSettings = stripUndefined({
+      ...settingsRef.current,
+      catalogUpdatedAt: nowIso,
+    });
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    saveCachedSettings(nextSettings);
+    persistSnapshotToLocalCatalog({ settings: nextSettings, catalogUpdatedAt: nowIso, syncedAt: Date.now() });
+    const pendingWaiters = pendingSettingsWaitersRef.current;
+    const pendingActor = pendingSettingsAuditActorRef.current;
+    pendingSettingsWaitersRef.current = [];
+    pendingSettingsAuditActorRef.current = null;
+    const res = await writeSettingsDocSerialized(pendingActor);
+    pendingWaiters.forEach((resolve) => resolve(res));
+  }, [currentStaff, persistSnapshotToLocalCatalog, writeSettingsDocSerialized]);
+
+  useEffect(() => {
+    if (currentView !== 'admin') return;
     void testConnection();
-  }, []);
+  }, [currentView]);
 
   useEffect(() => {
     try {
@@ -500,6 +1112,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Ignore storage error
     }
   }, [favorites]);
+
+  useEffect(() => {
+    const onStorageSync = (e: StorageEvent) => {
+      if (e.key === CART_STORAGE_KEY) {
+        setCart(loadLocalArray<CartEntry>(CART_STORAGE_KEY));
+      } else if (e.key === FAV_STORAGE_KEY) {
+        setFavorites(loadLocalArray<string>(FAV_STORAGE_KEY));
+      }
+    };
+    window.addEventListener('storage', onStorageSync);
+    return () => window.removeEventListener('storage', onStorageSync);
+  }, []);
 
   useEffect(() => {
     const onHashChange = () => {
@@ -519,19 +1143,21 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const writeAuditLog = useCallback(
     async (
-      actor: { name: string; role: string; email?: string },
+      actor: { name: string; role: string; username?: string; email?: string },
       action: string,
       details: string,
       isSecurityEvent = false
     ) => {
+      if (!auth.currentUser) return;
       const id = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const entry = stripUndefined({
         id,
-        actorName: actor.name,
-        actorEmail: actor.email,
-        actorRole: actor.role,
-        action,
-        details,
+        actorName: (actor.name || 'موظف').slice(0, 120),
+        actorUsername: actor.username ? actor.username.slice(0, 64) : undefined,
+        actorEmail: actor.email ? actor.email.slice(0, 160) : undefined,
+        actorRole: (actor.role || 'staff').slice(0, 40),
+        action: action.slice(0, 160),
+        details: details.slice(0, 600),
         timestamp: new Date().toISOString(),
         serverTimestamp: serverTimestamp(),
         isSecurityEvent,
@@ -539,130 +1165,228 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       try {
         await setDoc(doc(db, 'audit_log', id), entry);
       } catch (err) {
-        console.error('Audit log write notice:', err);
+        const code = (err as { code?: string })?.code;
+        if (code !== 'permission-denied') {
+          console.warn('Audit log write notice:', err);
+        }
       }
     },
     []
   );
 
-  // Auto-seed catalog when Owner first enters empty Firestore database
-  const ensureCatalogSeeded = useCallback(async (ownerActor: StaffUser) => {
-    try {
-      const catSnap = await getDocs(query(collection(db, 'categories'), limit(1)));
-      const settingsSnap = await getDoc(doc(db, 'settings', 'store'));
-      if (!catSnap.empty && settingsSnap.exists()) return;
-
-      const batch = writeBatch(db);
-      if (catSnap.empty) {
-        for (const cat of INITIAL_CATEGORIES) {
-          batch.set(doc(db, 'categories', cat.id), stripUndefined(cat));
-        }
-        for (const prod of INITIAL_PRODUCTS) {
-          const cleanProd = stripUndefined({
-            ...prod,
-            imageUrl: sanitizeImageForFirestore(prod.imageUrl),
-            originalImageUrl: undefined,
-          });
-          batch.set(doc(db, 'products', prod.id), cleanProd);
-        }
-        for (const ban of INITIAL_BANNERS) {
-          batch.set(
-            doc(db, 'banners', ban.id),
-            stripUndefined({ ...ban, imageUrl: sanitizeImageForFirestore(ban.imageUrl) })
-          );
-        }
-        for (const zone of INITIAL_ZONES) {
-          batch.set(doc(db, 'zones', zone.id), stripUndefined(zone));
-        }
-        for (const coup of INITIAL_COUPONS) {
-          const codeKey = coup.code.toUpperCase();
-          batch.set(doc(db, 'coupons', codeKey), stripUndefined({ ...coup, id: codeKey }));
-        }
-        for (const faq of INITIAL_FAQS) {
-          batch.set(doc(db, 'faqs', faq.id), stripUndefined(faq));
-        }
-      }
-      if (!settingsSnap.exists()) {
-        batch.set(
-          doc(db, 'settings', 'store'),
-          stripUndefined({
-            ...INITIAL_SETTINGS,
-            isTrialMode: false,
-            allowTrialQuickLogin: false,
-          })
-        );
-      }
-      await batch.commit();
-      await writeAuditLog(
-        ownerActor,
-        'تهيئة قاعدة البيانات السحابية',
-        'تم رفع الأقسام والمنتجات والبانرات والمناطق والإعدادات الافتراضية إلى Firestore بنجاح.',
-        true
-      );
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, 'initial-seed');
-    }
-  }, [writeAuditLog]);
-
-  // Listen to Firebase Auth state and resolve staff profile
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
-        setCurrentStaff(null);
-        setAuthReady(true);
-        return;
-      }
-
-      const emailLower = fbUser.email.toLowerCase();
+  // Auto-seed catalog once when Owner first enters empty or partially initialized Firestore database
+  const ensureCatalogSeeded = useCallback(
+    async (ownerActor: StaffUser, forceCheck = false) => {
       try {
-        const staffRef = doc(db, 'staff_users', emailLower);
-        const snap = await getDoc(staffRef);
-        const nowIso = new Date().toISOString();
+        if (!forceCheck) {
+          try {
+            if (localStorage.getItem(CATALOG_SEEDED_KEY) === '1') {
+              return;
+            }
+          } catch {
+            // Ignore storage read failure
+          }
+        }
 
-        if (emailLower === BOOTSTRAPPED_OWNER_EMAIL) {
-          const ownerDoc: StaffUser = snap.exists()
-            ? {
-                ...(snap.data() as StaffUser),
-                email: emailLower,
-                role: 'owner',
-                isActive: true,
-                mustChangePassword: false,
-                permissions: OWNER_PERMS,
-                lastLoginAt: nowIso,
-              }
-            : {
-                id: emailLower,
-                email: emailLower,
-                name: fbUser.displayName || 'مالك معرض طابا',
-                username: emailLower,
-                role: 'owner',
-                mustChangePassword: false,
-                isActive: true,
-                permissions: OWNER_PERMS,
-                createdAt: nowIso,
-                lastLoginAt: nowIso,
-              };
-          await setDoc(staffRef, stripUndefined({ ...ownerDoc, passwordHash: undefined }));
-          setCurrentStaff(ownerDoc);
-          setAuthError(null);
-          setAuthReady(true);
-          await ensureCatalogSeeded(ownerDoc);
-          await writeAuditLog(ownerDoc, 'تسجيل دخول المالك', `دخول موثق بحساب Google (${emailLower})`, true);
+        const [catSnap, prodSnap, banSnap, zoneSnap, coupSnap, faqSnap, settingsSnap] =
+          await Promise.all([
+            getDocs(query(collection(db, 'categories'), limit(1))),
+            getDocs(query(collection(db, 'products'), limit(1))),
+            getDocs(query(collection(db, 'banners'), limit(1))),
+            getDocs(query(collection(db, 'zones'), limit(1))),
+            getDocs(query(collection(db, 'coupons'), limit(1))),
+            getDocs(query(collection(db, 'faqs'), limit(1))),
+            getDoc(doc(db, 'settings', 'store')),
+          ]);
+
+        if (
+          !catSnap.empty &&
+          !prodSnap.empty &&
+          !banSnap.empty &&
+          !zoneSnap.empty &&
+          !coupSnap.empty &&
+          !faqSnap.empty &&
+          settingsSnap.exists()
+        ) {
+          try {
+            localStorage.setItem(CATALOG_SEEDED_KEY, '1');
+          } catch {
+            // Ignore storage write failure
+          }
           return;
         }
 
-        if (!snap.exists()) {
-          setAuthError(
-            `الحساب (${emailLower}) غير مسجل ضمن موظفي معرض طابا. يجب على المالك إضافة بريدك من لوحة الإدارة أولاً.`
-          );
+        const batch = writeBatch(db);
+        if (catSnap.empty) {
+          for (const cat of INITIAL_CATEGORIES) {
+            batch.set(doc(db, 'categories', cat.id), stripUndefined(cat));
+          }
+        }
+        if (prodSnap.empty) {
+          for (const prod of INITIAL_PRODUCTS) {
+            const maskedProd = stripUndefined({
+              ...prod,
+              internalPrice: INITIAL_SETTINGS.theme.showPricesOnStore ? prod.internalPrice : 0,
+              imageUrl: sanitizeImageForFirestore(prod.imageUrl),
+              originalImageUrl: undefined,
+            });
+            batch.set(doc(db, 'products', prod.id), maskedProd);
+            batch.set(doc(db, 'product_pricing', prod.id), {
+              id: prod.id,
+              internalPrice: prod.internalPrice,
+              updatedAt: new Date().toISOString(),
+            });
+          }
+        }
+        if (banSnap.empty) {
+          for (const ban of INITIAL_BANNERS) {
+            batch.set(
+              doc(db, 'banners', ban.id),
+              stripUndefined({ ...ban, imageUrl: sanitizeImageForFirestore(ban.imageUrl) })
+            );
+          }
+        }
+        if (zoneSnap.empty) {
+          for (const zone of INITIAL_ZONES) {
+            batch.set(doc(db, 'zones', zone.id), stripUndefined(zone));
+          }
+        }
+        if (coupSnap.empty) {
+          for (const coup of INITIAL_COUPONS) {
+            const codeKey = coup.code.toUpperCase();
+            batch.set(doc(db, 'coupons', codeKey), stripUndefined({ ...coup, id: codeKey }));
+          }
+        }
+        if (faqSnap.empty) {
+          for (const faq of INITIAL_FAQS) {
+            batch.set(doc(db, 'faqs', faq.id), stripUndefined(faq));
+          }
+        }
+        if (!settingsSnap.exists()) {
+          batch.set(doc(db, 'settings', 'store'), stripUndefined(INITIAL_SETTINGS));
+        }
+        await batch.commit();
+        try {
+          localStorage.setItem(CATALOG_SEEDED_KEY, '1');
+        } catch {
+          // Ignore storage write failure
+        }
+        await writeAuditLog(
+          ownerActor,
+          'تهيئة قاعدة البيانات السحابية',
+          'تم رفع الأقسام والمنتجات والبانرات والمناطق والإعدادات الافتراضية إلى Firestore بنجاح.',
+          true
+        );
+      } catch (error) {
+        console.warn('ensureCatalogSeeded notice:', error);
+      }
+    },
+    [writeAuditLog]
+  );
+
+  // Lazy check for owner_claim ONLY when navigating to Admin view (saves reads on storefront)
+  useEffect(() => {
+    if (currentView !== 'admin') return;
+    let active = true;
+    void (async () => {
+      try {
+        const snap = await getDocWithRetry(doc(db, 'system_bootstrap', 'owner_claim'));
+        if (!active) return;
+        setOwnerClaimed(snap.exists());
+        const data = snap.exists() ? (snap.data() as { ownerUid?: string }) : undefined;
+        setPrimaryOwnerUid(typeof data?.ownerUid === 'string' ? data.ownerUid : null);
+      } catch (err) {
+        if (!active) return;
+        console.warn('Bootstrap owner claim check notice:', err);
+        setOwnerClaimed(true);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [currentView]);
+
+  const resolveStaffFromUid = useCallback(
+    async (uid: string, recordAuditLogin: boolean): Promise<StaffUser | null> => {
+      const mapSnap = await getDocWithRetry(doc(db, 'staff_uid_map', uid));
+      if (!mapSnap.exists()) {
+        return null;
+      }
+      const mapped = mapSnap.data() as { username?: string };
+      const username = mapped.username ? normalizeStaffUsername(mapped.username) : '';
+      if (!isValidStaffUsername(username)) {
+        return null;
+      }
+
+      const staffRef = doc(db, 'staff_users', username);
+      const staffSnap = await getDocWithRetry(staffRef);
+      if (!staffSnap.exists()) {
+        return null;
+      }
+      const staffData = staffSnap.data() as StaffUser;
+      if (staffData.authUid !== uid) {
+        return null;
+      }
+      if (!staffData.isActive && staffData.role !== 'owner') {
+        return { ...staffData, id: username, username, isActive: false };
+      }
+
+      const nowIso = new Date().toISOString();
+      if (recordAuditLogin) {
+        await updateDoc(staffRef, { lastLoginAt: nowIso }).catch(() => {});
+      }
+      const resolvedStaff: StaffUser = {
+        ...staffData,
+        id: username,
+        username,
+        permissions: staffData.role === 'owner' ? OWNER_PERMS : staffData.permissions,
+        lastLoginAt: recordAuditLogin ? nowIso : staffData.lastLoginAt,
+      };
+      if (resolvedStaff.role === 'owner') {
+        await ensureCatalogSeeded(resolvedStaff);
+      }
+      if (recordAuditLogin) {
+        await writeAuditLog(
+          resolvedStaff,
+          resolvedStaff.role === 'owner' ? 'تسجيل دخول المالك' : 'تسجيل دخول موظف',
+          `دخول موثق باسم المستخدم (${username})`,
+          true
+        );
+      }
+      return resolvedStaff;
+    },
+    [ensureCatalogSeeded, writeAuditLog]
+  );
+
+  // Listen to Firebase Auth state and resolve staff profile securely by Auth UID
+  useEffect(() => {
+    let active = true;
+    let retryTimer: number | null = null;
+    let onlineListener: (() => void) | null = null;
+
+    const clearPendingRecovery = () => {
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      if (onlineListener) {
+        window.removeEventListener('online', onlineListener);
+        onlineListener = null;
+      }
+    };
+
+    const verifySignedInUid = async (uid: string) => {
+      try {
+        const resolved = await resolveStaffFromUid(uid, false);
+        if (!active || auth.currentUser?.uid !== uid) return;
+        if (!resolved) {
+          setAuthError('انتهت صلاحية بيانات الدخول أو تم تغيير كلمة المرور أو إزالة الحساب.');
           setCurrentStaff(null);
           setAuthReady(true);
           await signOut(auth);
           return;
         }
-
-        const staffData = snap.data() as StaffUser;
-        if (!staffData.isActive) {
+        if (!resolved.isActive) {
           setAuthError('تم إيقاف هذا الحساب مؤقتًا من قِبل مالك المعرض.');
           setCurrentStaff(null);
           setAuthReady(true);
@@ -670,133 +1394,418 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           return;
         }
 
-        await updateDoc(staffRef, {
-          lastLoginAt: nowIso,
-          name: staffData.name || fbUser.displayName || emailLower,
-        });
-        const resolvedStaff: StaffUser = {
-          ...staffData,
-          email: emailLower,
-          mustChangePassword: false,
-          lastLoginAt: nowIso,
-        };
-        setCurrentStaff(resolvedStaff);
+        clearPendingRecovery();
+        setCurrentStaff(resolved);
         setAuthError(null);
         setAuthReady(true);
-        await writeAuditLog(
-          resolvedStaff,
-          'تسجيل دخول موظف',
-          `دخول موثق بحساب Google (${emailLower})`,
-          true
-        );
       } catch (error) {
+        if (!active || auth.currentUser?.uid !== uid) return;
+        if (isTransientFirestoreOfflineError(error)) {
+          console.warn('Auth staff verification deferred while Firestore reconnects:', error);
+          setAuthError('جاري الاتصال بخادم قاعدة البيانات للتحقق من الجلسة...');
+          setAuthReady(true);
+          clearPendingRecovery();
+          retryTimer = window.setTimeout(() => {
+            if (active && auth.currentUser?.uid === uid) {
+              void verifySignedInUid(uid);
+            }
+          }, 3500);
+          onlineListener = () => {
+            if (active && auth.currentUser?.uid === uid) {
+              void verifySignedInUid(uid);
+            }
+          };
+          window.addEventListener('online', onlineListener, { once: true });
+          return;
+        }
+        const classified = classifyFirebaseError(error);
         console.error('Auth staff verification error:', error);
-        setAuthError('تعذر التحقق من صلاحية الحساب في قاعدة البيانات.');
+        recordAppError({
+          source: 'auth',
+          code: classified.code,
+          messageAr: classified.messageAr,
+          details: error instanceof Error ? error.message : String(error),
+        });
+        setAuthError(
+          classified.reason === 'unknown'
+            ? 'تعذر التحقق من صلاحية الحساب في قاعدة البيانات.'
+            : classified.messageAr
+        );
         setCurrentStaff(null);
         setAuthReady(true);
       }
+    };
+
+    const unsub = onAuthStateChanged(auth, (fbUser) => {
+      clearPendingRecovery();
+      if (isBootstrappingOwnerRef.current) {
+        return;
+      }
+      if (!fbUser) {
+        setCurrentStaff(null);
+        setAuthReady(true);
+        return;
+      }
+      void verifySignedInUid(fbUser.uid);
     });
 
-    return () => unsub();
-  }, [ensureCatalogSeeded, writeAuditLog]);
-
-  // Public Storefront Real-time Subscriptions
-  useEffect(() => {
-    const unsubs: Array<() => void> = [];
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'categories'),
-        (snap) => {
-          if (!snap.empty) {
-            const list = snap.docs
-              .map((d) => d.data() as Category)
-              .sort((a, b) => a.sortOrder - b.sortOrder);
-            setCategories(list);
-          }
-          setIsCloudLoading(false);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'categories')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'products'),
-        (snap) => {
-          if (!snap.empty) {
-            const list = snap.docs
-              .map((d) => d.data() as Product)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            setProducts(list);
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'products')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'banners'),
-        (snap) => {
-          if (!snap.empty) {
-            const list = snap.docs
-              .map((d) => d.data() as Banner)
-              .sort((a, b) => a.sortOrder - b.sortOrder);
-            setBanners(list);
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'banners')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'zones'),
-        (snap) => {
-          if (!snap.empty) {
-            setZones(snap.docs.map((d) => d.data() as DeliveryZone));
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'zones')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'faqs'),
-        (snap) => {
-          if (!snap.empty) {
-            setFaqs(snap.docs.map((d) => d.data() as FaqItem));
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'faqs')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'settings', 'store'),
-        (snap) => {
-          if (snap.exists()) {
-            setSettings(mergeSettingsWithDefaults(snap.data() as Partial<StoreSettings>));
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.GET, 'settings/store')
-      )
-    );
-
     return () => {
-      unsubs.forEach((u) => u());
+      active = false;
+      clearPendingRecovery();
+      unsub();
     };
+  }, [resolveStaffFromUid]);
+
+  // Cache-first Storefront Sync via bounded getDocs (zero permanent listeners for public visitors)
+  const refreshStorefrontCatalog = useCallback(async (force = false) => {
+    try {
+      const cached = loadCachedCatalog();
+      const settingsSnap = await getDoc(doc(db, 'settings', 'store'));
+      let remoteSettings = settingsRef.current;
+      let remoteCatalogUpdatedAt: string | undefined;
+
+      if (settingsSnap.exists()) {
+        const rawSettings = settingsSnap.data() as Partial<StoreSettings>;
+        remoteCatalogUpdatedAt = rawSettings.catalogUpdatedAt;
+        remoteSettings = mergeSettingsWithDefaults(rawSettings);
+        settingsRef.current = remoteSettings;
+        setSettings(remoteSettings);
+        saveCachedSettings(remoteSettings);
+      }
+
+      const cacheFresh =
+        !force &&
+        cached &&
+        cached.categories.length > 0 &&
+        cached.products.length > 0 &&
+        Date.now() - cached.syncedAt < CATALOG_TTL_MS &&
+        (!remoteCatalogUpdatedAt || cached.catalogUpdatedAt === remoteCatalogUpdatedAt);
+
+      if (cacheFresh && storefrontSyncedOnceRef.current) {
+        setIsBannersReady(true);
+        setIsCloudLoading(false);
+        return;
+      }
+
+      if (
+        !force &&
+        cached &&
+        cached.categories.length > 0 &&
+        cached.products.length > 0 &&
+        remoteCatalogUpdatedAt &&
+        cached.catalogUpdatedAt === remoteCatalogUpdatedAt &&
+        Date.now() - cached.syncedAt < 30 * 60 * 1000
+      ) {
+        storefrontSyncedOnceRef.current = true;
+        setIsBannersReady(true);
+        setIsCloudLoading(false);
+        return;
+      }
+
+      const [catSnap, prodSnap, banSnap, zoneSnap, faqSnap, revSnap] = await Promise.all([
+        getDocs(collection(db, 'categories')),
+        getDocs(collection(db, 'products')),
+        getDocs(collection(db, 'banners')),
+        getDocs(collection(db, 'zones')),
+        getDocs(collection(db, 'faqs')),
+        getDocs(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120))),
+      ]);
+
+      const storeInitialized = settingsSnap.exists();
+      const nextCats = !catSnap.empty
+        ? catSnap.docs.map((d) => d.data() as Category).sort((a, b) => a.sortOrder - b.sortOrder)
+        : storeInitialized
+        ? []
+        : categories;
+      const nextProds = !prodSnap.empty
+        ? prodSnap.docs
+            .map((d) => d.data() as Product)
+            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        : storeInitialized
+        ? []
+        : rawProducts;
+      const nextBans = !banSnap.empty
+        ? banSnap.docs
+            .map((d) => normalizeBannerCopy(d.data() as Banner))
+            .sort((a, b) => a.sortOrder - b.sortOrder)
+        : storeInitialized
+        ? []
+        : banners;
+      const nextZones = !zoneSnap.empty
+        ? zoneSnap.docs.map((d) => d.data() as DeliveryZone)
+        : storeInitialized
+        ? []
+        : zones;
+      const nextFaqs = !faqSnap.empty
+        ? faqSnap.docs.map((d) => d.data() as FaqItem)
+        : storeInitialized
+        ? []
+        : faqs;
+      const nextRevs = revSnap.docs
+        .map((d) => d.data() as ProductReview)
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+      if (!catSnap.empty || storeInitialized) setCategories(nextCats);
+      if (!prodSnap.empty || storeInitialized) setRawProducts(nextProds);
+      if (!banSnap.empty || storeInitialized) {
+        setBanners(nextBans);
+        saveCachedBanners(nextBans);
+      }
+      if (!zoneSnap.empty || storeInitialized) setZones(nextZones);
+      if (!faqSnap.empty || storeInitialized) setFaqs(nextFaqs);
+      setReviews(nextRevs);
+
+      saveCachedCatalog({
+        categories: nextCats,
+        products: nextProds,
+        banners: nextBans,
+        zones: nextZones,
+        faqs: nextFaqs,
+        reviews: nextRevs,
+        settings: remoteSettings,
+        catalogUpdatedAt: remoteCatalogUpdatedAt ?? remoteSettings.catalogUpdatedAt,
+        syncedAt: Date.now(),
+      });
+      storefrontSyncedOnceRef.current = true;
+    } catch (err) {
+      console.warn('Storefront catalog sync notice (keeping cached data):', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'catalog',
+        code: classified.code,
+        messageAr: 'تعذر تحديث بيانات المتجر من السحابة (تم العرض من الذاكرة المؤقتة)',
+        details: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setIsBannersReady(true);
+      setIsCloudLoading(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Reviews listener (approved-only for guests; all for authenticated staff)
+  // Switch between Storefront (low-read cached sync) and Authenticated Admin (real-time listeners)
+  const useLiveCatalogListeners = Boolean(currentView === 'admin' && currentStaff);
+
   useEffect(() => {
-    if (!authReady) return;
-    const revQuery = currentStaff
-      ? collection(db, 'reviews')
-      : query(collection(db, 'reviews'), where('status', '==', 'approved'));
+    if (useLiveCatalogListeners) {
+      const unsubs: Array<() => void> = [];
+      let bannersSynced = false;
+      let settingsSynced = false;
+      const markReady = () => {
+        if (bannersSynced && settingsSynced) {
+          setIsBannersReady(true);
+        }
+      };
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'categories'),
+          (snap) => {
+            if (!snap.empty || !snap.metadata.fromCache) {
+              const list = snap.docs
+                .map((d) => d.data() as Category)
+                .sort((a, b) => a.sortOrder - b.sortOrder);
+              setCategories(list);
+              persistSnapshotToLocalCatalog({ categories: list });
+            }
+            setIsCloudLoading(false);
+          },
+          (err) => console.warn('Admin categories listener notice:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'products'),
+          (snap) => {
+            if (!snap.empty || !snap.metadata.fromCache) {
+              const list = snap.docs
+                .map((d) => d.data() as Product)
+                .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+              setRawProducts(list);
+              persistSnapshotToLocalCatalog({ products: list });
+            }
+          },
+          (err) => console.warn('Admin products listener notice:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'banners'),
+          (snap) => {
+            if (!snap.empty || !snap.metadata.fromCache) {
+              const list = snap.docs
+                .map((d) => normalizeBannerCopy(d.data() as Banner))
+                .sort((a, b) => a.sortOrder - b.sortOrder);
+              setBanners(list);
+              saveCachedBanners(list);
+              persistSnapshotToLocalCatalog({ banners: list });
+            }
+            bannersSynced = true;
+            markReady();
+          },
+          (err) => {
+            bannersSynced = true;
+            markReady();
+            console.warn('Admin banners listener notice:', err);
+          }
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'zones'),
+          (snap) => {
+            if (!snap.empty || !snap.metadata.fromCache) {
+              const list = snap.docs.map((d) => d.data() as DeliveryZone);
+              setZones(list);
+              persistSnapshotToLocalCatalog({ zones: list });
+            }
+          },
+          (err) => console.warn('Admin zones listener notice:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'faqs'),
+          (snap) => {
+            if (!snap.empty || !snap.metadata.fromCache) {
+              const list = snap.docs.map((d) => d.data() as FaqItem);
+              setFaqs(list);
+              persistSnapshotToLocalCatalog({ faqs: list });
+            }
+          },
+          (err) => console.warn('Admin faqs listener notice:', err)
+        )
+      );
+
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'settings', 'store'),
+          (snap) => {
+            if (snap.exists()) {
+              const merged = mergeSettingsWithDefaults(snap.data() as Partial<StoreSettings>);
+              settingsRef.current = merged;
+              setSettings(merged);
+              saveCachedSettings(merged);
+              persistSnapshotToLocalCatalog({
+                settings: merged,
+                catalogUpdatedAt: merged.catalogUpdatedAt,
+              });
+            }
+            settingsSynced = true;
+            markReady();
+          },
+          (err) => {
+            settingsSynced = true;
+            markReady();
+            console.warn('Admin settings listener notice:', err);
+          }
+        )
+      );
+
+      return () => {
+        unsubs.forEach((u) => u());
+      };
+    }
+
+    const readinessFallbackTimer = window.setTimeout(() => {
+      setIsBannersReady(true);
+    }, 2000);
+    void refreshStorefrontCatalog(false);
+
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void refreshStorefrontCatalog(false);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearTimeout(readinessFallbackTimer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [useLiveCatalogListeners, refreshStorefrontCatalog, persistSnapshotToLocalCatalog]);
+
+  // Persist 18 -> 19 / 2007 -> 2008 copy cleanup & legacy price isolation once when authorized staff signs in
+  useEffect(() => {
+    if (!currentStaff || hasUpgraded18To19Ref.current) return;
+    const canEditHomepage =
+      currentStaff.role === 'owner' || currentStaff.permissions.manageHomepage;
+    const canEditProducts =
+      currentStaff.role === 'owner' || currentStaff.permissions.manageProducts;
+    if (!canEditHomepage && !canEditProducts) return;
+
+    void (async () => {
+      try {
+        const [banSnap, settingsSnap, prodSnap, pricingSnap] = await Promise.all([
+          canEditHomepage ? getDocs(collection(db, 'banners')) : Promise.resolve(null),
+          getDoc(doc(db, 'settings', 'store')),
+          canEditProducts ? getDocs(collection(db, 'products')) : Promise.resolve(null),
+          canEditProducts ? getDocs(collection(db, 'product_pricing')) : Promise.resolve(null),
+        ]);
+        const plan = planCatalogMigration({
+          banners: banSnap ? banSnap.docs.map((d) => ({ ...(d.data() as Banner), id: (d.data() as Banner).id || d.id })) : [],
+          rawSettings: settingsSnap.exists() ? (settingsSnap.data() as Partial<StoreSettings>) : null,
+          products: prodSnap ? prodSnap.docs.map((d) => ({ ...(d.data() as Product), id: (d.data() as Product).id || d.id })) : [],
+          existingPricingIds: new Set(pricingSnap ? pricingSnap.docs.map((d) => d.id) : []),
+          canEditHomepage,
+          canEditProducts,
+          fallbackShowPrices: settingsRef.current.theme.showPricesOnStore,
+          nowIso: new Date().toISOString(),
+        });
+
+        const migrationOps: Array<(batch: WriteBatch) => void> = [];
+        for (const bannerDoc of plan.bannersToUpsert) {
+          migrationOps.push((batch) => batch.set(doc(db, 'banners', bannerDoc.id), bannerDoc));
+        }
+        if (plan.settingsCopyMigrated && plan.nextSettings) {
+          const nextSettings = plan.nextSettings;
+          settingsRef.current = nextSettings;
+          setSettings(nextSettings);
+          saveCachedSettings(nextSettings);
+          persistSnapshotToLocalCatalog({
+            settings: nextSettings,
+            catalogUpdatedAt: nextSettings.catalogUpdatedAt,
+          });
+        }
+        for (const pricingDoc of plan.pricingToCreate) {
+          migrationOps.push((batch) => batch.set(doc(db, 'product_pricing', pricingDoc.id), pricingDoc));
+        }
+        for (const pid of plan.productIdsToScrubPrice) {
+          migrationOps.push((batch) => batch.update(doc(db, 'products', pid), { internalPrice: 0 }));
+        }
+        if (plan.shouldWriteSettings && plan.nextSettings) {
+          const nextSettings = plan.nextSettings;
+          migrationOps.push((batch) => batch.set(doc(db, 'settings', 'store'), nextSettings));
+        }
+
+        if (migrationOps.length > 0) {
+          await commitBatchedOps(migrationOps);
+        }
+        hasUpgraded18To19Ref.current = true;
+      } catch (err) {
+        console.warn('Bootstrap catalog migration notice:', err);
+        recordAppError({
+          source: 'firestore',
+          code: (err as { code?: string })?.code,
+          messageAr: 'تعذر إكمال الترحيل التلقائي للبيانات القديمة عند دخول الإدارة',
+          details: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+  }, [currentStaff, persistSnapshotToLocalCatalog]);
+
+  // Reviews listener (active only in Admin view or when staff manages reviews; storefront uses refreshStorefrontCatalog)
+  const canManageReviews = Boolean(
+    currentStaff && (currentStaff.role === 'owner' || currentStaff.permissions.manageReviews)
+  );
+  useEffect(() => {
+    if (!authReady || !useLiveCatalogListeners) return;
+    const revQuery = canManageReviews
+      ? query(collection(db, 'reviews'), limit(200))
+      : query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120));
 
     const unsub = onSnapshot(
       revQuery,
@@ -806,12 +1815,35 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
         setReviews(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'reviews')
+      (err) => {
+        if (isSelfDeletingRef.current) return;
+        const code = (err as { code?: string })?.code;
+        if (canManageReviews && code === 'permission-denied' && auth.currentUser) {
+          void resolveStaffFromUid(auth.currentUser.uid, false).then((fresh) => {
+            if (!fresh) {
+              setAuthError('تمت إزالة صلاحية دخول هذا الحساب أو تغيير كلمة مروره من قِبل المالك.');
+              setCurrentStaff(null);
+              void signOut(auth);
+            } else if (!fresh.isActive) {
+              setAuthError('تم إيقاف هذا الحساب مؤقتًا من قِبل مالك المعرض.');
+              setCurrentStaff(null);
+              void signOut(auth);
+            } else {
+              setCurrentStaff(fresh);
+            }
+          });
+          return;
+        }
+        console.warn('Admin reviews listener notice:', err);
+      }
     );
     return () => unsub();
-  }, [authReady, currentStaff]);
+  }, [authReady, useLiveCatalogListeners, canManageReviews, resolveStaffFromUid]);
 
-  // Authenticated Staff-Only Real-time Subscriptions
+  // Authenticated Staff-Only Real-time Subscriptions (strictly permission-scoped to match Firestore rules)
+  const staffIdentityKey = currentStaff ? `${currentStaff.id}:${currentStaff.role}` : null;
+  const staffPermsKey = currentStaff ? JSON.stringify(currentStaff.permissions) : '';
+
   useEffect(() => {
     if (!authReady || !currentStaff) {
       setOrders([]);
@@ -819,76 +1851,218 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setReturnRequests([]);
       setStaffUsers([]);
       setAuditLog([]);
+      setMissingProductRequests([]);
+      setStockAlerts([]);
+      setSiteFeedback([]);
+      setPriceStockLogs([]);
       setBackupSnapshots([]);
+      setPrivatePricingMap({});
+      setReadNotificationIds([]);
+      setDismissedNotificationIds([]);
       return;
     }
 
     const unsubs: Array<() => void> = [];
-    const emailLower = (currentStaff.email || currentStaff.id).toLowerCase();
+    const usernameLower = normalizeStaffUsername(currentStaff.username || currentStaff.id);
     const isOwner = currentStaff.role === 'owner';
+    const perms = currentStaff.permissions;
+    const handleStaffListenerError = async (err: unknown, op: OperationType, path: string) => {
+      if (isSelfDeletingRef.current) return;
+      const code = (err as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        const fbUser = auth.currentUser;
+        if (!fbUser) return;
+        try {
+          const fresh = await resolveStaffFromUid(fbUser.uid, false);
+          if (!fresh) {
+            setAuthError('تمت إزالة صلاحية دخول هذا الحساب أو تغيير كلمة مروره من قِبل المالك.');
+            setCurrentStaff(null);
+            await signOut(auth);
+            return;
+          }
+          if (!fresh.isActive) {
+            setAuthError('تم إيقاف هذا الحساب مؤقتًا من قِبل مالك المعرض.');
+            setCurrentStaff(null);
+            await signOut(auth);
+            return;
+          }
+          if (
+            JSON.stringify(fresh.permissions) !== JSON.stringify(currentStaff.permissions) ||
+            fresh.role !== currentStaff.role
+          ) {
+            setCurrentStaff(fresh);
+            return;
+          }
+        } catch {
+          // Fall through cleanly
+        }
+      }
+      console.warn(`Staff listener notice (${op} ${path}):`, err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: `تعذر مزامنة البيانات المباشرة (${path})`,
+        details: err instanceof Error ? err.message : String(err),
+      });
+    };
 
+    // Live self-profile watcher (enforces real-time suspension, UID/password rotation, or role/permission changes)
     unsubs.push(
       onSnapshot(
-        collection(db, 'orders'),
+        doc(db, 'staff_users', usernameLower),
         (snap) => {
-          const list = snap.docs
-            .map((d) => d.data() as Order)
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          setOrders(list);
+          if (!snap.exists()) {
+            if (isSelfDeletingRef.current) return;
+            setAuthError('تمت إزالة صلاحية دخول هذا الحساب من قاعدة البيانات.');
+            setCurrentStaff(null);
+            void signOut(auth);
+            return;
+          }
+          const fresh = snap.data() as StaffUser;
+          const activeUid = auth.currentUser?.uid;
+          if (fresh.authUid && activeUid && fresh.authUid !== activeUid) {
+            setAuthError('تم تحديث كلمة مرور هذا الحساب أو إنهاء الجلسة من قِبل المالك. يرجى تسجيل الدخول مجددًا.');
+            setCurrentStaff(null);
+            void signOut(auth);
+            return;
+          }
+          if (!fresh.isActive && fresh.role !== 'owner') {
+            setAuthError('تم إيقاف هذا الحساب مؤقتًا من قِبل مالك المعرض.');
+            setCurrentStaff(null);
+            void signOut(auth);
+            return;
+          }
+          setCurrentStaff((prev) => {
+            if (!prev) return { ...fresh, id: usernameLower, username: usernameLower };
+            const prevPerms = JSON.stringify(prev.permissions);
+            const nextPerms = JSON.stringify(fresh.permissions);
+            if (
+              prev.role === fresh.role &&
+              prev.isActive === fresh.isActive &&
+              prev.name === fresh.name &&
+              prev.credentialVersion === fresh.credentialVersion &&
+              prevPerms === nextPerms
+            ) {
+              return prev;
+            }
+            return { ...fresh, id: usernameLower, username: usernameLower };
+          });
         },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'orders')
+        (err) => {
+          if (isSelfDeletingRef.current) return;
+          console.warn('Self staff listener notice:', err);
+          setAuthError('انتهت صلاحية الجلسة أو تم تغيير كلمة المرور من قِبل المالك.');
+          setCurrentStaff(null);
+          void signOut(auth);
+        }
       )
     );
 
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'complaints'),
-        (snap) => {
-          const list = snap.docs
-            .map((d) => d.data() as ComplaintSuggestion)
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          setComplaints(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'complaints')
-      )
-    );
+    if (isOwner || perms.manageProducts || perms.manageOrders || perms.viewReports) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'product_pricing'),
+          (snap) => {
+            const nextMap: Record<string, number> = {};
+            snap.docs.forEach((d) => {
+              const data = d.data() as Partial<ProductPriceEntry> & { productId?: string };
+              const pid = data.id || data.productId || d.id;
+              if (typeof data.internalPrice === 'number' && Number.isFinite(data.internalPrice)) {
+                nextMap[pid] = data.internalPrice;
+              }
+            });
+            setPrivatePricingMap(nextMap);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'product_pricing')
+        )
+      );
+    } else {
+      setPrivatePricingMap({});
+    }
+
+    if (isOwner || perms.manageOrders || perms.viewReports || perms.manageDelivery) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'orders'), limit(250)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as Order)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setOrders(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'orders')
+        )
+      );
+    } else {
+      setOrders([]);
+    }
+
+    if (isOwner || perms.manageDelivery || perms.manageOrders || perms.manageReviews) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'complaints'), limit(150)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as ComplaintSuggestion)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setComplaints(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'complaints')
+        )
+      );
+    } else {
+      setComplaints([]);
+    }
+
+    if (isOwner || perms.manageOrders || perms.manageDelivery) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'return_requests'), limit(150)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as ReturnRequest)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setReturnRequests(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'return_requests')
+        )
+      );
+    } else {
+      setReturnRequests([]);
+    }
+
+    if (isOwner || perms.manageOrders || perms.manageDelivery) {
+      unsubs.push(
+        onSnapshot(
+          collection(db, 'staff_users'),
+          (snap) => {
+            setStaffUsers(snap.docs.map((d) => d.data() as StaffUser));
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'staff_users')
+        )
+      );
+    } else {
+      setStaffUsers([currentStaff]);
+    }
+
+    if (isOwner || perms.manageOffers || perms.manageOrders) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'coupons'), limit(100)),
+          (snap) => {
+            setCoupons(snap.docs.map((d) => d.data() as Coupon));
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'coupons')
+        )
+      );
+    } else {
+      setCoupons([]);
+    }
 
     unsubs.push(
       onSnapshot(
-        collection(db, 'return_requests'),
-        (snap) => {
-          const list = snap.docs
-            .map((d) => d.data() as ReturnRequest)
-            .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-          setReturnRequests(list);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'return_requests')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'staff_users'),
-        (snap) => {
-          setStaffUsers(snap.docs.map((d) => d.data() as StaffUser));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'staff_users')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'coupons'),
-        (snap) => {
-          setCoupons(snap.docs.map((d) => d.data() as Coupon));
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'coupons')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
-        doc(db, 'staff_notification_state', emailLower),
+        doc(db, 'staff_notification_state', usernameLower),
         (snap) => {
           if (snap.exists()) {
             const data = snap.data() as {
@@ -899,97 +2073,294 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setDismissedNotificationIds(data.dismissedNotificationIds ?? []);
           }
         },
-        (err) => handleFirestoreError(err, OperationType.GET, `staff_notification_state/${emailLower}`)
+        (err) =>
+          void handleStaffListenerError(
+            err,
+            OperationType.GET,
+            `staff_notification_state/${usernameLower}`
+          )
       )
     );
 
-    // Automatically apply customer pre-prep actions onto staff orders collection
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'order_customer_actions'),
-        async (snap) => {
-          for (const actionDoc of snap.docs) {
-            const act = actionDoc.data() as {
-              id: string;
-              orderId: string;
-              actionType: 'edit' | 'cancel' | 'substitute_response';
-              payload: Record<string, unknown>;
-            };
-            try {
-              const ordRef = doc(db, 'orders', act.orderId);
-              const ordSnap = await getDoc(ordRef);
-              if (ordSnap.exists()) {
-                const ord = ordSnap.data() as Order;
-                const trackingKey = `${ord.orderNumber.toUpperCase()}_${ord.customerPhone.replace(/\s+/g, '')}`;
-                const trackingRef = doc(db, 'order_tracking', trackingKey);
-                const trackingSnap = await getDoc(trackingRef);
-                if (trackingSnap.exists()) {
+    // Automatically apply customer pre-prep actions onto staff orders collection atomically
+    if (isOwner || perms.manageOrders) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'order_customer_actions'), limit(50)),
+          async (snap) => {
+            for (const actionDoc of snap.docs) {
+              const act = actionDoc.data() as {
+                id: string;
+                orderId: string;
+                actionType: 'edit' | 'cancel' | 'substitute_response';
+                payload: Record<string, unknown>;
+              };
+              if (act.actionType === 'cancel' && !isOwner && !perms.cancelOrders) {
+                continue;
+              }
+              try {
+                const ordRef = doc(db, 'orders', act.orderId);
+                await runTransaction(db, async (tx) => {
+                  const freshActSnap = await tx.get(actionDoc.ref);
+                  if (!freshActSnap.exists()) return;
+
+                  const ordSnap = await tx.get(ordRef);
+                  if (!ordSnap.exists()) {
+                    tx.delete(actionDoc.ref);
+                    return;
+                  }
+
+                  const ord = ordSnap.data() as Order & { serverCreatedAt?: unknown };
+                  const trackingKey =
+                    ord.trackingKey ||
+                    `${ord.orderNumber.toUpperCase()}_${ord.customerPhone.replace(/[^0-9]/g, '')}`;
+                  const trackingRef = doc(db, 'order_tracking', trackingKey);
+                  const trackingSnap = await tx.get(trackingRef);
+                  if (!trackingSnap.exists()) {
+                    tx.delete(actionDoc.ref);
+                    return;
+                  }
+
                   const tData = trackingSnap.data() as Partial<Order>;
-                  const batch = writeBatch(db);
-                  batch.set(
+                  const nextStatus = tData.status ?? ord.status;
+                  const nextItems = tData.items ?? ord.items;
+                  const wasDeducted = ord.stockDeducted === true;
+
+                  const shouldRestoreOnCancel =
+                    wasDeducted && act.actionType === 'cancel' && nextStatus === 'ملغي';
+                  const shouldAdjustOnEdit =
+                    wasDeducted && act.actionType === 'edit' && nextStatus !== 'ملغي';
+
+                  const oldQtyByProd = new Map<string, number>();
+                  for (const it of ord.items) {
+                    oldQtyByProd.set(it.productId, (oldQtyByProd.get(it.productId) ?? 0) + it.quantity);
+                  }
+                  const newQtyByProd = new Map<string, number>();
+                  for (const it of nextItems) {
+                    newQtyByProd.set(it.productId, (newQtyByProd.get(it.productId) ?? 0) + it.quantity);
+                  }
+
+                  const affectedProdIds = Array.from(
+                    new Set([...oldQtyByProd.keys(), ...newQtyByProd.keys()])
+                  );
+                  const prodSnaps = new Map<string, Product>();
+                  if (shouldRestoreOnCancel || shouldAdjustOnEdit) {
+                    const pDocs = await Promise.all(
+                      affectedProdIds.map((pid) => tx.get(doc(db, 'products', pid)))
+                    );
+                    pDocs.forEach((pSnap, idx) => {
+                      if (pSnap.exists()) {
+                        prodSnaps.set(affectedProdIds[idx], pSnap.data() as Product);
+                      }
+                    });
+                  }
+
+                  if (shouldRestoreOnCancel) {
+                    for (const [pid, oldQty] of oldQtyByProd.entries()) {
+                      const pData = prodSnaps.get(pid);
+                      if (!pData || oldQty <= 0) continue;
+                      const nextQty = pData.stockQty + oldQty;
+                      const nextAvail = computeProductAvailability(nextQty, pData.lowStockThreshold);
+                      tx.update(doc(db, 'products', pid), {
+                        stockQty: nextQty,
+                        availability: nextAvail,
+                      });
+                    }
+                  } else if (shouldAdjustOnEdit) {
+                    for (const pid of affectedProdIds) {
+                      const pData = prodSnaps.get(pid);
+                      if (!pData) continue;
+                      const delta = (oldQtyByProd.get(pid) ?? 0) - (newQtyByProd.get(pid) ?? 0);
+                      if (delta === 0) continue;
+                      const nextQty = Math.max(0, pData.stockQty + delta);
+                      const nextAvail = computeProductAvailability(nextQty, pData.lowStockThreshold);
+                      tx.update(doc(db, 'products', pid), {
+                        stockQty: nextQty,
+                        availability: nextAvail,
+                      });
+                    }
+                  }
+
+                  tx.set(
                     ordRef,
                     stripUndefined({
                       ...ord,
-                      status: tData.status ?? ord.status,
+                      status: nextStatus,
                       cancellationReason: tData.cancellationReason ?? ord.cancellationReason,
                       detailedAddress: tData.detailedAddress ?? ord.detailedAddress,
                       landmark: tData.landmark ?? ord.landmark,
                       notes: tData.notes ?? ord.notes,
-                      items: tData.items ?? ord.items,
+                      items: nextItems,
                       history: tData.history ?? ord.history,
+                      stockDeducted: shouldRestoreOnCancel ? false : ord.stockDeducted,
                       priceReviewedByStaff:
                         act.actionType === 'edit' ? false : ord.priceReviewedByStaff,
                       customerApprovedTotal:
                         act.actionType === 'edit' ? false : ord.customerApprovedTotal,
+                      trackingKey: tData.trackingKey ?? ord.trackingKey,
+                      actionAuthHash: tData.actionAuthHash ?? ord.actionAuthHash,
+                      customerActionCount: tData.customerActionCount ?? ord.customerActionCount,
+                      lastCustomerActionId: tData.lastCustomerActionId ?? ord.lastCustomerActionId,
+                      serverCreatedAt: ord.serverCreatedAt ?? serverTimestamp(),
                     })
                   );
-                  batch.delete(actionDoc.ref);
-                  await batch.commit();
-                } else {
-                  await deleteDoc(actionDoc.ref);
-                }
-              } else {
-                await deleteDoc(actionDoc.ref);
+                  tx.delete(actionDoc.ref);
+                });
+              } catch (err) {
+                console.error('Error syncing customer order action:', err);
               }
-            } catch (err) {
-              console.error('Error syncing customer order action:', err);
             }
-          }
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'order_customer_actions')
-      )
-    );
-
-    if (isOwner || currentStaff.permissions.viewAuditLog) {
-      unsubs.push(
-        onSnapshot(
-          query(collection(db, 'audit_log'), orderBy('timestamp', 'desc'), limit(200)),
-          (snap) => {
-            setAuditLog(snap.docs.map((d) => d.data() as AuditLogEntry));
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'audit_log')
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'order_customer_actions')
         )
       );
     }
 
-    if (isOwner || currentStaff.permissions.manageDelivery || currentStaff.permissions.manageHomepage) {
+    if (isOwner || perms.viewAuditLog) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'backup_snapshots'), orderBy('createdAt', 'desc'), limit(10)),
+          query(collection(db, 'audit_log'), orderBy('timestamp', 'desc'), limit(150)),
+          (snap) => {
+            setAuditLog(snap.docs.map((d) => d.data() as AuditLogEntry));
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'audit_log')
+        )
+      );
+    } else {
+      setAuditLog([]);
+    }
+
+    if (isOwner || perms.manageDelivery || perms.manageHomepage) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'backup_snapshots'), orderBy('createdAt', 'desc'), limit(5)),
           (snap) => {
             setBackupSnapshots(snap.docs.map((d) => d.data() as BackupSnapshot));
           },
-          (err) => handleFirestoreError(err, OperationType.LIST, 'backup_snapshots')
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'backup_snapshots')
         )
       );
+    } else {
+      setBackupSnapshots([]);
+    }
+
+    if (isOwner || perms.manageProducts || perms.manageOrders) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'missing_product_requests'), limit(150)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as MissingProductRequest)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setMissingProductRequests(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'missing_product_requests')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'stock_alerts'), limit(150)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as StockAlertSubscription)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setStockAlerts(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'stock_alerts')
+        )
+      );
+    } else {
+      setMissingProductRequests([]);
+      setStockAlerts([]);
+    }
+
+    if (isOwner || perms.manageReviews || perms.manageOrders) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'site_feedback'), limit(150)),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => d.data() as SiteExperienceFeedback)
+              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            setSiteFeedback(list);
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'site_feedback')
+        )
+      );
+    } else {
+      setSiteFeedback([]);
+    }
+
+    if (isOwner || perms.viewReports || perms.manageProducts) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'price_stock_logs'), orderBy('changedAt', 'desc'), limit(150)),
+          (snap) => {
+            setPriceStockLogs(snap.docs.map((d) => d.data() as PriceStockLogEntry));
+          },
+          (err) => void handleStaffListenerError(err, OperationType.LIST, 'price_stock_logs')
+        )
+      );
+    } else {
+      setPriceStockLogs([]);
     }
 
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [authReady, currentStaff]);
+  }, [authReady, staffIdentityKey, staffPermsKey]);
 
-  // Periodic automatic snapshot scheduler (runs only when authorized staff has backup rights)
+  const buildCompactCloudBackupJson = useCallback(() => {
+    const cleanStrip = <T extends Record<string, unknown>>(item: T) => {
+      const { serverCreatedAt: _s, ...rest } = item;
+      return rest;
+    };
+    const baseData = {
+      categories,
+      products: products.map(({ originalImageUrl: _orig, ...rest }) => rest),
+      banners,
+      zones,
+      coupons,
+      orders: orders.map((o) => cleanStrip(o as unknown as Record<string, unknown>)),
+      reviews: reviews.map((r) => cleanStrip(r as unknown as Record<string, unknown>)),
+      complaints: complaints.map((c) => cleanStrip(c as unknown as Record<string, unknown>)),
+      returnRequests: returnRequests.map((r) => cleanStrip(r as unknown as Record<string, unknown>)),
+      faqs,
+      settings,
+    };
+    const fullStr = JSON.stringify(baseData, null, 2);
+    if (getUtf8ByteLength(fullStr) <= 440000) return fullStr;
+
+    // Strip inline data: URLs if needed so cloud snapshot stays strictly below Firestore 500KB limit
+    const strippedData = {
+      ...baseData,
+      products: baseData.products.map((p) =>
+        p.imageUrl && p.imageUrl.startsWith('data:') ? { ...p, imageUrl: undefined } : p
+      ),
+      banners: banners.map((b) =>
+        b.imageUrl && b.imageUrl.startsWith('data:') ? { ...b, imageUrl: undefined } : b
+      ),
+      settings:
+        settings.brandLogoUrl && settings.brandLogoUrl.startsWith('data:')
+          ? { ...settings, brandLogoUrl: INITIAL_SETTINGS.brandLogoUrl }
+          : settings,
+    };
+    return JSON.stringify(strippedData);
+  }, [
+    categories,
+    products,
+    banners,
+    zones,
+    coupons,
+    orders,
+    reviews,
+    complaints,
+    returnRequests,
+    faqs,
+    settings,
+  ]);
+
+  // Periodic automatic snapshot scheduler (tracks timestamp locally so settings/store is never dirty-written)
   useEffect(() => {
     if (!currentStaff || !settings.autoBackupEnabled) return;
     const canBackup =
@@ -999,29 +2370,25 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!canBackup) return;
 
     const intervalMs = Math.max(1, settings.autoBackupIntervalHours || 6) * 60 * 60 * 1000;
-    const lastTs = settings.lastAutoBackupAt ? new Date(settings.lastAutoBackupAt).getTime() : 0;
+    let lastLocalTs = 0;
+    try {
+      const savedTs = localStorage.getItem(LAST_AUTO_BACKUP_KEY);
+      if (savedTs) lastLocalTs = new Date(savedTs).getTime() || 0;
+    } catch {
+      // Ignore storage read error
+    }
+    const latestAutoSnapTs = backupSnapshots.find((s) => s.kind === 'auto')?.createdAt
+      ? new Date(backupSnapshots.find((s) => s.kind === 'auto')!.createdAt).getTime()
+      : 0;
+    const settingsTs = settings.lastAutoBackupAt
+      ? new Date(settings.lastAutoBackupAt).getTime()
+      : 0;
+    const lastTs = Math.max(lastLocalTs, latestAutoSnapTs, settingsTs);
 
     if (!lastTs || Date.now() - lastTs >= intervalMs) {
       const nowIso = new Date().toISOString();
-      const payloadJson = JSON.stringify(
-        {
-          categories,
-          products,
-          banners,
-          zones,
-          coupons,
-          orders,
-          reviews,
-          complaints,
-          returnRequests,
-          faqs,
-          settings,
-          staffUsers,
-        },
-        null,
-        2
-      );
-      if (payloadJson.length <= 840000) {
+      const payloadJson = buildCompactCloudBackupJson();
+      if (getUtf8ByteLength(payloadJson) <= 480000 && payloadJson.length <= 495000) {
         const snapId = `snap-auto-${Date.now()}`;
         const snap: BackupSnapshot = {
           id: snapId,
@@ -1044,89 +2411,260 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           },
           payloadJson,
         };
+        try {
+          localStorage.setItem(LAST_AUTO_BACKUP_KEY, nowIso);
+        } catch {
+          // Ignore storage write failure
+        }
         void setDoc(doc(db, 'backup_snapshots', snapId), stripUndefined(snap)).catch(() => {});
-        void setDoc(
-          doc(db, 'settings', 'store'),
-          stripUndefined({ ...settings, lastAutoBackupAt: nowIso })
-        ).catch(() => {});
       }
     }
   }, [
     currentStaff,
-    settings,
-    categories,
-    products,
-    banners,
-    zones,
-    coupons,
-    orders,
-    reviews,
-    complaints,
-    returnRequests,
-    faqs,
-    staffUsers,
+    settings.autoBackupEnabled,
+    settings.autoBackupIntervalHours,
+    settings.lastAutoBackupAt,
+    backupSnapshots,
+    products.length,
+    categories.length,
+    orders.length,
+    returnRequests.length,
+    complaints.length,
+    staffUsers.length,
+    buildCompactCloudBackupJson,
   ]);
 
-  // ==================== Auth Handlers ====================
+  // ==================== Auth Handlers (Username + Password via Firebase Auth) ====================
 
-  const loginWithGoogle = async () => {
+  const bootstrapOwnerAccount = async (payload: {
+    name: string;
+    username: string;
+    password: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
     setAuthError(null);
+    const cleanName = payload.name.trim();
+    const cleanUsername = normalizeStaffUsername(payload.username);
+    if (cleanName.length < 2) {
+      return { ok: false, error: 'يرجى إدخال اسم المالك (حرفان على الأقل).' };
+    }
+    if (!isValidStaffUsername(cleanUsername)) {
+      return {
+        ok: false,
+        error:
+          'اسم المستخدم يجب أن يكون بالإنجليزية (3 إلى 40 حرفًا: حروف صغيرة أو أرقام أو . _ - بدون مسافات أو @).',
+      };
+    }
+    if (payload.password.length < 8) {
+      return { ok: false, error: 'كلمة المرور يجب أن تتكون من 8 أحرف على الأقل.' };
+    }
+
+    const claimSnap = await getDocWithRetry(doc(db, 'system_bootstrap', 'owner_claim'));
+    if (claimSnap.exists()) {
+      setOwnerClaimed(true);
+      return { ok: false, error: 'تمت تهيئة حساب المالك مسبقًا. يرجى تسجيل الدخول مباشرة.' };
+    }
+
+    const authEmailAlias = buildStaffAuthAlias(cleanUsername, 1);
+    const nowIso = new Date().toISOString();
+    isBootstrappingOwnerRef.current = true;
     try {
-      await signInWithPopup(auth, googleProvider);
+      const cred = await createUserWithEmailAndPassword(auth, authEmailAlias, payload.password);
+      const uid = cred.user.uid;
+      const ownerDoc: StaffUser = {
+        id: cleanUsername,
+        username: cleanUsername,
+        name: cleanName,
+        role: 'owner',
+        isActive: true,
+        permissions: OWNER_PERMS,
+        authUid: uid,
+        authEmailAlias,
+        credentialVersion: 1,
+        passwordUpdatedAt: nowIso,
+        createdAt: nowIso,
+        lastLoginAt: nowIso,
+      };
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'system_bootstrap', 'owner_claim'), {
+        claimed: true,
+        ownerUid: uid,
+        claimedAt: nowIso,
+      });
+      batch.set(doc(db, 'staff_uid_map', uid), {
+        username: cleanUsername,
+        updatedAt: nowIso,
+      });
+      batch.set(doc(db, 'staff_login_directory', cleanUsername), {
+        username: cleanUsername,
+        authEmailAlias,
+      });
+      batch.set(doc(db, 'staff_users', cleanUsername), stripUndefined(ownerDoc));
+      await batch.commit();
+
+      setOwnerClaimed(true);
+      setCurrentStaff(ownerDoc);
+      setAuthReady(true);
+      await ensureCatalogSeeded(ownerDoc);
+      await writeAuditLog(
+        ownerDoc,
+        'تهيئة حساب المالك الرئيسي',
+        `إنشاء حساب المالك (${cleanUsername}) بنظام اسم المستخدم وكلمة المرور الآمن`,
+        true
+      );
       return { ok: true };
     } catch (err) {
-      const msg =
-        err instanceof Error && err.message.includes('popup-closed')
-          ? 'تم إغلاق نافذة تسجيل الدخول قبل إتمام العملية.'
-          : 'تعذر تسجيل الدخول بحساب Google، يرجى المحاولة مرة أخرى.';
+      await signOut(auth).catch(() => {});
+      const msg = mapFirebaseAuthError(err);
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      isBootstrappingOwnerRef.current = false;
+    }
+  };
+
+  const loginWithCredentials = async (
+    username: string,
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    setAuthError(null);
+    const cleanUsername = normalizeStaffUsername(username);
+    if (!isValidStaffUsername(cleanUsername)) {
+      const msg = 'يرجى إدخال اسم مستخدم صحيح (أحرف إنجليزية أو أرقام أو . _ - بدون @).';
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    }
+    if (!password) {
+      const msg = 'يرجى إدخال كلمة المرور.';
+      setAuthError(msg);
+      return { ok: false, error: msg };
+    }
+
+    try {
+      const dirSnap = await getDocWithRetry(doc(db, 'staff_login_directory', cleanUsername));
+      if (!dirSnap.exists()) {
+        const msg = 'اسم المستخدم أو كلمة المرور غير صحيحة.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      }
+      const dirData = dirSnap.data() as { authEmailAlias?: string };
+      if (!dirData.authEmailAlias) {
+        const msg = 'تعذر العثور على بيانات المصادقة لهذا الحساب.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      }
+
+      const cred = await signInWithEmailAndPassword(auth, dirData.authEmailAlias, password);
+      const resolved = await resolveStaffFromUid(cred.user.uid, true);
+      if (!resolved) {
+        await signOut(auth).catch(() => {});
+        const msg = 'انتهت صلاحية بيانات الدخول أو تم تغيير كلمة المرور مؤخرًا.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      }
+      if (!resolved.isActive) {
+        await signOut(auth).catch(() => {});
+        const msg = 'تم إيقاف هذا الحساب مؤقتًا من قِبل مالك المعرض.';
+        setAuthError(msg);
+        return { ok: false, error: msg };
+      }
+      setCurrentStaff(resolved);
+      setAuthError(null);
+      return { ok: true };
+    } catch (err) {
+      const msg = mapFirebaseAuthError(err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'auth',
+        code: classified.code,
+        messageAr: msg,
+        details: err instanceof Error ? err.message : String(err),
+      });
       setAuthError(msg);
       return { ok: false, error: msg };
     }
   };
 
-  const loginStaff = async (_username: string, _password: string) => {
-    return loginWithGoogle();
-  };
-
-  const loginDemoRole = async (_role: StaffRole) => {
-    await loginWithGoogle();
-  };
-
   const logoutStaff = () => {
-    if (currentStaff) {
-      void writeAuditLog(currentStaff, 'تسجيل خروج', 'خروج آمن من لوحة الإدارة', true);
-    }
-    void signOut(auth);
+    const staffSnapshot = currentStaff;
     setCurrentStaff(null);
-  };
-
-  const changeOwnPassword = async (_newPassword: string) => {
-    // Handled natively via Google Sign-In
+    void (async () => {
+      try {
+        if (staffSnapshot && auth.currentUser) {
+          await writeAuditLog(staffSnapshot, 'تسجيل خروج', 'خروج آمن من لوحة الإدارة', true);
+        }
+      } finally {
+        await signOut(auth).catch(() => {});
+      }
+    })();
   };
 
   // ==================== Cart & Favorites ====================
 
-  const addToCart = (productId: string, qty = 1) => {
+  const matchesCartEntry = (
+    c: CartEntry,
+    productId: string,
+    selectedColor?: string,
+    selectedSize?: string
+  ) =>
+    c.productId === productId &&
+    (c.selectedColor ?? '') === (selectedColor ?? '') &&
+    (c.selectedSize ?? '') === (selectedSize ?? '');
+
+  const addToCart = (
+    productId: string,
+    qty = 1,
+    variant?: { selectedColor?: string; selectedSize?: string; unitPriceDelta?: number }
+  ) => {
     const prod = products.find((p) => p.id === productId);
     if (!prod || prod.availability === 'غير متوفر') return;
+    const selColor = variant?.selectedColor?.trim() || undefined;
+    const selSize = variant?.selectedSize?.trim() || undefined;
+    const delta = variant?.unitPriceDelta ?? 0;
     setCart((prev) => {
-      const existing = prev.find((c) => c.productId === productId);
+      const existing = prev.find((c) => matchesCartEntry(c, productId, selColor, selSize));
       return existing
-        ? prev.map((c) => (c.productId === productId ? { ...c, quantity: c.quantity + qty } : c))
-        : [...prev, { productId, quantity: qty }];
+        ? prev.map((c) =>
+            matchesCartEntry(c, productId, selColor, selSize)
+              ? { ...c, quantity: c.quantity + qty, unitPriceDelta: delta || c.unitPriceDelta }
+              : c
+          )
+        : [
+            ...prev,
+            {
+              productId,
+              quantity: qty,
+              ...(selColor ? { selectedColor: selColor } : {}),
+              ...(selSize ? { selectedSize: selSize } : {}),
+              ...(delta ? { unitPriceDelta: delta } : {}),
+            },
+          ];
     });
   };
 
-  const updateCartQty = (productId: string, qty: number) => {
+  const updateCartQty = (
+    productId: string,
+    qty: number,
+    selectedColor?: string,
+    selectedSize?: string
+  ) => {
     if (qty <= 0) {
-      setCart((prev) => prev.filter((c) => c.productId !== productId));
+      setCart((prev) =>
+        prev.filter((c) => !matchesCartEntry(c, productId, selectedColor, selectedSize))
+      );
       return;
     }
-    setCart((prev) => prev.map((c) => (c.productId === productId ? { ...c, quantity: qty } : c)));
+    setCart((prev) =>
+      prev.map((c) =>
+        matchesCartEntry(c, productId, selectedColor, selectedSize) ? { ...c, quantity: qty } : c
+      )
+    );
   };
 
-  const removeFromCart = (productId: string) => {
-    setCart((prev) => prev.filter((c) => c.productId !== productId));
+  const removeFromCart = (productId: string, selectedColor?: string, selectedSize?: string) => {
+    setCart((prev) =>
+      prev.filter((c) => !matchesCartEntry(c, productId, selectedColor, selectedSize))
+    );
   };
 
   const clearCart = () => setCart([]);
@@ -1195,7 +2733,12 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { valid: false, message: 'يرجى إدخال كود كوبون صحيح' };
     }
     try {
-      const snap = await getDoc(doc(db, 'coupons', clean));
+      const snap = await Promise.race([
+        getDoc(doc(db, 'coupons', clean)),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('COUPON_TIMEOUT')), 8000)
+        ),
+      ]);
       if (!snap.exists()) {
         return { valid: false, message: 'كود الكوبون غير موجود' };
       }
@@ -1203,7 +2746,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCheckedCouponsCache((prev) => ({ ...prev, [clean]: coupon }));
       return evaluateCoupon(coupon, totalItemsCount);
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `coupons/${clean}`);
+      console.warn('Coupon validation notice:', error);
+      return {
+        valid: false,
+        message: 'تعذر التحقق من الكوبون حاليًا، يمكنك إرسال الطلب بدون كوبون أو المحاولة مجددًا.',
+      };
     }
   };
 
@@ -1233,7 +2780,12 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: false, error: 'السلة فارغة' };
     }
 
-    const phoneClean = payload.customerPhone.replace(/\s+/g, '');
+    const nameClean = payload.customerName.trim();
+    if (nameClean.length < 2 || nameClean.length > 120) {
+      return { ok: false, error: 'يرجى إدخال اسم العميل (حرفين على الأقل)' };
+    }
+
+    const phoneClean = normalizePhoneDigits(payload.customerPhone);
     if (!/^01[0125][0-9]{8}$/.test(phoneClean)) {
       return { ok: false, error: 'يرجى إدخال رقم هاتف مصري صحيح مكون من 11 رقمًا' };
     }
@@ -1251,15 +2803,28 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
+    if (cart.length > 25) {
+      return {
+        ok: false,
+        error: 'الحد الأقصى للطلب الواحد هو 25 صنفًا. يرجى تقسيم الطلب على طلبين أو تقليل عدد الأصناف.',
+      };
+    }
+
     const items: OrderItem[] = cart
       .map((entry) => {
         const prod = products.find((p) => p.id === entry.productId);
+        const qty = Math.max(1, Math.min(500, Math.floor(entry.quantity || 1)));
         if (!prod) return null;
+        const variantParts = [entry.selectedColor, entry.selectedSize].filter(Boolean);
+        const displayName =
+          variantParts.length > 0
+            ? `${prod.name} (${variantParts.join(' · ')})`.slice(0, 160)
+            : prod.name.slice(0, 160);
         return {
           productId: prod.id,
-          productName: prod.name,
-          quantity: entry.quantity,
-          internalUnitPrice: prod.internalPrice,
+          productName: displayName,
+          quantity: qty,
+          internalUnitPrice: 0, // Never trust browser-submitted unit prices at checkout; resolved authoritatively by staff from Firestore catalog
         };
       })
       .filter((x): x is OrderItem => x !== null);
@@ -1268,19 +2833,105 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: false, error: 'لم يتم العثور على المنتجات المختارة في السلة' };
     }
 
+    const cleanIdemKey = payload.idempotencyKey
+      ? payload.idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+      : '';
+    const orderFingerprint = `${phoneClean}|${zone.id}|${items
+      .map((it) => `${it.productId}:${it.quantity}`)
+      .sort()
+      .join(',')}`;
+
+    if (cleanIdemKey) {
+      if (inFlightOrderKeysRef.current.has(cleanIdemKey)) {
+        return { ok: false, error: 'جاري تسجيل طلبك حاليًا، يرجى الانتظار لحظات.' };
+      }
+      const existingOrder = [...orders, ...trackedOrdersCache].find(
+        (o) => o.idempotencyKey && o.idempotencyKey === payload.idempotencyKey
+      );
+      if (existingOrder) {
+        return {
+          ok: true,
+          order: existingOrder,
+          trackingSecret: getSavedOrderSecret(existingOrder.orderNumber, phoneClean),
+        };
+      }
+      const localSubmitted = loadSubmittedIdemEntries();
+      const matchedIdem = localSubmitted.find((x) => x.key === cleanIdemKey);
+      if (matchedIdem) {
+        setCart([]);
+        return {
+          ok: true,
+          order: matchedIdem.order,
+          trackingSecret:
+            matchedIdem.trackingSecret ??
+            getSavedOrderSecret(matchedIdem.order.orderNumber, phoneClean),
+        };
+      }
+      const recentDupCutoff = Date.now() - 90 * 1000;
+      const recentSameContent = localSubmitted.find(
+        (x) => x.fingerprint === orderFingerprint && x.savedAt >= recentDupCutoff
+      );
+      if (recentSameContent) {
+        setCart([]);
+        return {
+          ok: true,
+          order: recentSameContent.order,
+          trackingSecret:
+            recentSameContent.trackingSecret ??
+            getSavedOrderSecret(recentSameContent.order.orderNumber, phoneClean),
+        };
+      }
+    }
+
+    // Cross-tab lock to prevent double-submit across multiple open browser tabs
+    try {
+      const lockRaw = localStorage.getItem(ORDER_SUBMIT_LOCK_KEY);
+      if (lockRaw) {
+        const lock = JSON.parse(lockRaw) as { key?: string; fingerprint?: string; expiresAt?: number };
+        if (lock.expiresAt && lock.expiresAt > Date.now() && lock.fingerprint === orderFingerprint) {
+          return { ok: false, error: 'جاري تسجيل هذا الطلب بالفعل في نافذة أخرى، يرجى الانتظار لحظات.' };
+        }
+      }
+      localStorage.setItem(
+        ORDER_SUBMIT_LOCK_KEY,
+        JSON.stringify({
+          key: cleanIdemKey || 'auto',
+          fingerprint: orderFingerprint,
+          expiresAt: Date.now() + 20000,
+        })
+      );
+    } catch {
+      // Ignore storage errors
+    }
+
     let appliedCouponCode: string | undefined;
     if (payload.couponCode && payload.couponCode.trim()) {
       const check = await validateCouponAsync(payload.couponCode, totalQty);
       if (!check.valid) {
+        try {
+          localStorage.removeItem(ORDER_SUBMIT_LOCK_KEY);
+        } catch {
+          // Ignore storage error
+        }
         return { ok: false, error: check.message };
       }
       appliedCouponCode = check.coupon?.code;
     }
 
-    const orderNumSuffix = `${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
+    const orderNumSuffix = `${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 89)}`;
     const orderNumber = `TABA-${orderNumSuffix}`;
-    const orderId = `ord-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
-    const composedAddress = payload.streetName?.trim()
+    const orderId =
+      cleanIdemKey.length >= 6
+        ? `ord-${cleanIdemKey}`
+        : `ord-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
+    const trackingSecret = generateOrderTrackingSecret();
+    const trackingKey = await deriveOrderTrackingKey(orderNumber, phoneClean, trackingSecret);
+    const actionAuthHash = await deriveOrderActionChainTip(
+      orderNumber,
+      phoneClean,
+      trackingSecret
+    );
+    const rawComposedAddress = payload.streetName?.trim()
       ? [
           payload.streetName.trim(),
           payload.buildingNumber?.trim() ? `عمارة/منزل ${payload.buildingNumber.trim()}` : '',
@@ -1291,24 +2942,27 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .filter(Boolean)
           .join(' — ')
       : payload.detailedAddress.trim();
+    const composedAddress = (
+      rawComposedAddress.length >= 3 ? rawComposedAddress : `${rawComposedAddress} (${zone.name})`
+    ).slice(0, 400);
 
     const nowIso = new Date().toISOString();
     const newOrder: Order = {
       id: orderId,
       orderNumber,
-      customerName: payload.customerName.trim(),
+      customerName: nameClean,
       customerPhone: phoneClean,
       zoneId: zone.id,
       zoneName: zone.name,
       addressType: payload.addressType,
-      streetName: payload.streetName?.trim() || undefined,
-      buildingNumber: payload.buildingNumber?.trim() || undefined,
-      floorNumber: payload.floorNumber?.trim() || undefined,
-      apartmentNumber: payload.apartmentNumber?.trim() || undefined,
-      locationUrl: payload.locationUrl?.trim() || undefined,
+      streetName: payload.streetName?.trim().slice(0, 160) || undefined,
+      buildingNumber: payload.buildingNumber?.trim().slice(0, 40) || undefined,
+      floorNumber: payload.floorNumber?.trim().slice(0, 40) || undefined,
+      apartmentNumber: payload.apartmentNumber?.trim().slice(0, 40) || undefined,
+      locationUrl: payload.locationUrl?.trim().slice(0, 400) || undefined,
       detailedAddress: composedAddress,
-      landmark: payload.landmark.trim() || 'غير محدد',
-      notes: payload.notes.trim(),
+      landmark: (payload.landmark.trim() || 'غير محدد').slice(0, 200),
+      notes: payload.notes.trim().slice(0, 500),
       couponCode: appliedCouponCode,
       deliveryFee: zone.fee,
       reviewedDiscount: 0,
@@ -1328,64 +2982,201 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         },
       ],
       createdAt: nowIso,
-      idempotencyKey: payload.idempotencyKey,
+      idempotencyKey: cleanIdemKey || payload.idempotencyKey,
+      stockDeducted: false,
+      requestCounted: false,
+      trackingKey,
+      actionAuthHash,
+      customerActionCount: 0,
     };
 
-    const trackingKey = `${orderNumber}_${phoneClean}`;
+    if (cleanIdemKey) {
+      inFlightOrderKeysRef.current.add(cleanIdemKey);
+    }
     try {
-      const phoneHistRef = doc(db, 'phone_order_histories', phoneClean);
-      const phoneHistSnap = await getDoc(phoneHistRef);
-      const prevNums = phoneHistSnap.exists()
-        ? ((phoneHistSnap.data() as { orderNumbers?: string[] }).orderNumbers ?? [])
-        : [];
-      const nextNums = [orderNumber, ...prevNums.filter((n) => n !== orderNumber)].slice(0, 50);
-
       const batch = writeBatch(db);
       batch.set(
         doc(db, 'orders', orderId),
-        stripUndefined({ ...newOrder, serverCreatedAt: serverTimestamp() })
+        stripUndefined({
+          ...newOrder,
+          customerActionCount: undefined,
+          serverCreatedAt: serverTimestamp(),
+        })
       );
       batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(newOrder));
-      batch.set(phoneHistRef, { orderNumbers: nextNums, updatedAt: serverTimestamp() });
-      await batch.commit();
 
+      await Promise.race([
+        batch.commit(),
+        new Promise<never>((_, reject) =>
+          window.setTimeout(() => reject(new Error('ORDER_SUBMIT_TIMEOUT')), 15000)
+        ),
+      ]);
+
+      if (cleanIdemKey) {
+        saveSubmittedIdemEntry({
+          key: cleanIdemKey,
+          fingerprint: orderFingerprint,
+          order: newOrder,
+          trackingSecret,
+          savedAt: Date.now(),
+        });
+      }
       setCart([]);
       setTrackedOrdersCache((prev) => [newOrder, ...prev.filter((o) => o.id !== newOrder.id)]);
+      saveOrderAccessLocal(orderNumber, phoneClean, trackingSecret);
+      saveOrderStatusSnapshot(orderNumber, newOrder.status);
+      return { ok: true, order: newOrder, trackingSecret };
+    } catch (error) {
+      console.warn('Order submit notice:', error);
+      const code = (error as { code?: string })?.code ?? '';
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      if (code === 'already-exists' || rawMessage.includes('already exists')) {
+        const cached = cleanIdemKey
+          ? loadSubmittedIdemEntries().find((x) => x.key === cleanIdemKey)
+          : undefined;
+        const resolved = cached?.order ?? newOrder;
+        setCart([]);
+        setTrackedOrdersCache((prev) => [resolved, ...prev.filter((o) => o.id !== resolved.id)]);
+        return {
+          ok: true,
+          order: resolved,
+          trackingSecret:
+            cached?.trackingSecret ?? getSavedOrderSecret(resolved.orderNumber, phoneClean),
+        };
+      }
+      if (rawMessage === 'ORDER_SUBMIT_TIMEOUT') {
+        recordAppError({
+          source: 'order',
+          code: 'order_timeout',
+          messageAr: 'انتهى وقت انتظار إرسال الطلب إلى قاعدة البيانات',
+        });
+        return {
+          ok: false,
+          error:
+            'انتهى وقت انتظار الاتصال بقاعدة البيانات (15 ثانية). يرجى التأكد من اتصال الإنترنت والمحاولة مرة أخرى.',
+        };
+      }
+      const classified = classifyFirebaseError(error);
+      recordAppError({
+        source: 'order',
+        code: classified.code,
+        messageAr: classified.messageAr,
+        details: rawMessage,
+      });
+      if (classified.reason === 'quota_exceeded') {
+        return { ok: false, error: classified.messageAr };
+      }
+      if (code === 'permission-denied' || rawMessage.includes('permission-denied')) {
+        try {
+          const [zoneSnap, prodSnap] = await Promise.all([
+            getDoc(doc(db, 'zones', zone.id)),
+            getDoc(doc(db, 'products', items[0].productId)),
+          ]);
+          if (!zoneSnap.exists() || !prodSnap.exists()) {
+            return {
+              ok: false,
+              error:
+                'المنتجات أو مناطق التوصيل غير مهيّأة في قاعدة البيانات السحابية بعد. افتح لوحة الإدارة (#/admin) وسجّل الدخول بحساب المالك ليتم رفع البيانات تلقائيًا ثم أعد المحاولة.',
+            };
+          }
+          const remoteZone = zoneSnap.data() as Partial<DeliveryZone>;
+          if (
+            !remoteZone.isActive ||
+            remoteZone.fee !== zone.fee ||
+            remoteZone.name !== zone.name
+          ) {
+            return {
+              ok: false,
+              error:
+                'تم تعديل بيانات منطقة التوصيل أو رسومها في لوحة الإدارة، يرجى تحديث الصفحة ثم إعادة تسجيل الطلب.',
+            };
+          }
+        } catch {
+          // Fall through to rules notice if diagnostic read itself is blocked
+        }
+        return {
+          ok: false,
+          error:
+            'تم رفض تسجيل الطلب من قواعد الأمان (Firestore Rules). تأكد من نشر أحدث ملف firestore.rules على هذا المشروع.',
+        };
+      }
+      if (code === 'unavailable' || rawMessage.toLowerCase().includes('offline')) {
+        return {
+          ok: false,
+          error: 'أنت غير متصل بالإنترنت حاليًا، يرجى التحقق من الشبكة والمحاولة مرة أخرى.',
+        };
+      }
+      return {
+        ok: false,
+        error: 'حدث خطأ غير متوقع أثناء إرسال الطلب. لم يتم خصم أي مبلغ، يرجى المحاولة مرة أخرى.',
+      };
+    } finally {
+      if (cleanIdemKey) {
+        inFlightOrderKeysRef.current.delete(cleanIdemKey);
+      }
       try {
-        const localSaved = loadLocalArray<{ orderNumber: string; phone: string }>(
-          MY_ORDERS_STORAGE_KEY
-        );
-        localStorage.setItem(
-          MY_ORDERS_STORAGE_KEY,
-          JSON.stringify([{ orderNumber, phone: phoneClean }, ...localSaved].slice(0, 20))
-        );
+        localStorage.removeItem(ORDER_SUBMIT_LOCK_KEY);
       } catch {
         // Ignore storage errors
       }
-      return { ok: true, order: newOrder };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `orders/${orderId}`);
     }
   };
 
   // ==================== Order & Return Tracking (Cross-Device) ====================
 
-  const fetchOrderTracking = async (orderNumber: string, phone: string): Promise<Order | null> => {
+  const fetchOrderTracking = async (
+    orderNumber: string,
+    phone: string,
+    customerSecret?: string
+  ): Promise<Order | null> => {
     const numClean = orderNumber.trim().toUpperCase();
     const phoneClean = phone.replace(/[^0-9]/g, '');
     if (!numClean || !phoneClean) return null;
 
-    const trackingKey = `${numClean}_${phoneClean}`;
+    const cleanSecret = normalizeTrackingSecret(
+      customerSecret || getSavedOrderSecret(numClean, phoneClean) || ''
+    );
+    const staffMatched =
+      currentStaff &&
+      (currentStaff.role === 'owner' || currentStaff.permissions.manageOrders)
+        ? orders.find(
+            (o) =>
+              o.orderNumber.toUpperCase() === numClean &&
+              o.customerPhone.replace(/[^0-9]/g, '') === phoneClean
+          )
+        : undefined;
+
+    const candidateKeys: string[] = [];
+    if (cleanSecret.length >= 8) {
+      const secretKey = await deriveOrderTrackingKey(numClean, phoneClean, cleanSecret);
+      candidateKeys.push(secretKey);
+    }
+    const keylessKey = await deriveKeylessOrderTrackingKey(numClean, phoneClean);
+    if (!candidateKeys.includes(keylessKey)) {
+      candidateKeys.push(keylessKey);
+    }
+    if (staffMatched?.trackingKey && !candidateKeys.includes(staffMatched.trackingKey)) {
+      candidateKeys.push(staffMatched.trackingKey);
+    }
+
     try {
-      const snap = await getDoc(doc(db, 'order_tracking', trackingKey));
-      if (!snap.exists()) return null;
-      const t = snap.data() as Record<string, unknown>;
+      let matchedSnap: { id: string; data: Record<string, unknown> } | null = null;
+      for (const candidateKey of candidateKeys) {
+        const snap = await getDoc(doc(db, 'order_tracking', candidateKey));
+        if (snap.exists()) {
+          matchedSnap = { id: candidateKey, data: snap.data() as Record<string, unknown> };
+          break;
+        }
+      }
+      if (!matchedSnap) return staffMatched ?? null;
+      const t = matchedSnap.data;
+      const trackingKey = matchedSnap.id;
       const mapped: Order = {
         id: String(t.orderId),
         orderNumber: String(t.orderNumber),
         customerName: String(t.customerName),
         customerPhone: phoneClean,
-        zoneId: '',
+        zoneId: staffMatched?.zoneId ?? '',
         zoneName: String(t.zoneName),
         addressType: t.addressType as AddressPlaceType | undefined,
         detailedAddress: String(t.detailedAddress),
@@ -1404,31 +3195,89 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         items: (t.items as OrderItem[]) || [],
         history: (t.history as Order['history']) || [],
         createdAt: String(t.createdAt),
+        trackingKey: t.trackingKey ? String(t.trackingKey) : trackingKey,
+        actionAuthHash: t.actionAuthHash ? String(t.actionAuthHash) : undefined,
+        customerActionCount:
+          typeof t.customerActionCount === 'number' ? t.customerActionCount : 0,
+        lastCustomerActionId: t.lastCustomerActionId
+          ? String(t.lastCustomerActionId)
+          : undefined,
       };
       setTrackedOrdersCache((prev) => [mapped, ...prev.filter((o) => o.id !== mapped.id)]);
+      saveOrderAccessLocal(
+        mapped.orderNumber,
+        phoneClean,
+        trackingKey === keylessKey ? undefined : cleanSecret || undefined
+      );
+      saveOrderStatusSnapshot(mapped.orderNumber, mapped.status);
       return mapped;
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `order_tracking/${trackingKey}`);
+      const code = (error as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        return null;
+      }
+      console.warn('fetchOrderTracking error:', error);
+      return staffMatched ?? null;
     }
   };
 
   const fetchOrdersByPhone = async (phone: string): Promise<Order[]> => {
     const phoneClean = phone.replace(/[^0-9]/g, '');
     if (!/^01[0125][0-9]{8}$/.test(phoneClean)) return [];
+    const localSaved = loadLocalArray<SavedOrderAccess>(MY_ORDERS_STORAGE_KEY).filter(
+      (entry) =>
+        typeof entry?.orderNumber === 'string' &&
+        typeof entry?.phone === 'string' &&
+        entry.phone.replace(/[^0-9]/g, '') === phoneClean
+    );
+
+    const secretByOrderNum = new Map<string, string | undefined>();
+    for (const entry of localSaved) {
+      const ordNum = entry.orderNumber.trim().toUpperCase();
+      if (!secretByOrderNum.has(ordNum) || entry.trackingSecret) {
+        secretByOrderNum.set(ordNum, entry.trackingSecret);
+      }
+    }
+
+    const canReadStaffIndex = Boolean(
+      currentStaff &&
+        (currentStaff.role === 'owner' ||
+          currentStaff.permissions.manageOrders ||
+          currentStaff.permissions.viewReports ||
+          currentStaff.permissions.manageDelivery)
+    );
+    let staffIndexedNums: string[] = [];
+    if (canReadStaffIndex) {
+      try {
+        const histSnap = await getDoc(doc(db, 'phone_order_histories', phoneClean));
+        if (histSnap.exists()) {
+          staffIndexedNums = (
+            (histSnap.data() as { orderNumbers?: string[] }).orderNumbers ?? []
+          ).map((n) => n.trim().toUpperCase());
+        }
+      } catch {
+        // Ignore staff index fallback error
+      }
+    }
+
+    const orderNumbers = Array.from(
+      new Set([...secretByOrderNum.keys(), ...staffIndexedNums])
+    ).slice(0, 20);
+    if (orderNumbers.length === 0) return [];
     try {
-      const histSnap = await getDoc(doc(db, 'phone_order_histories', phoneClean));
-      if (!histSnap.exists()) return [];
-      const orderNumbers = ((histSnap.data() as { orderNumbers?: string[] }).orderNumbers ?? []).slice(
-        0,
-        20
-      );
       const results = await Promise.all(
-        orderNumbers.map((ordNum) => fetchOrderTracking(ordNum, phoneClean))
+        orderNumbers.map((ordNum) =>
+          fetchOrderTracking(ordNum, phoneClean, secretByOrderNum.get(ordNum))
+        )
       );
       return results.filter((x): x is Order => x !== null);
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `phone_order_histories/${phoneClean}`);
+    } catch {
+      return [];
     }
+  };
+
+  const hasSavedOrderSecret = (orderNumber: string, phone: string): boolean => {
+    return Boolean(getSavedOrderSecret(orderNumber, phone));
   };
 
   const trackOrderPrivate = (orderNumber: string, phone: string) => {
@@ -1466,7 +3315,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       landmark: string;
       notes: string;
       items: Array<{ productId: string; quantity: number }>;
-    }
+    },
+    customerSecret?: string
   ) => {
     if (!settings.allowCustomerOrderEdit) {
       return { ok: false, error: 'خاصية تعديل الطلبات غير مفعلة حاليًا من إدارة المعرض' };
@@ -1479,7 +3329,31 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (order.status !== 'طلب جديد' && order.status !== 'تم التأكيد') {
       return { ok: false, error: 'لا يمكن تعديل الطلب بعد بدء مرحلة التجهيز' };
     }
-    const validUpdates = updates.items.filter((i) => i.quantity > 0);
+    const rawSecret = normalizeTrackingSecret(
+      customerSecret || getSavedOrderSecret(order.orderNumber, phoneClean) || ''
+    );
+    const keylessKey = await deriveKeylessOrderTrackingKey(order.orderNumber, phoneClean);
+    const isLegacyKeyless = order.trackingKey === keylessKey;
+    if (!isLegacyKeyless && rawSecret.length < 8) {
+      return {
+        ok: false,
+        error: 'يلزم إدخال كود التتبع السري الخاص بالطلب لتأكيد الملكية وتعديله.',
+      };
+    }
+    const expectedKey = isLegacyKeyless
+      ? keylessKey
+      : await deriveOrderTrackingKey(order.orderNumber, phoneClean, rawSecret);
+    if (order.trackingKey && order.trackingKey !== expectedKey) {
+      return { ok: false, error: 'كود التتبع السري المدخل غير صحيح لهذا الطلب.' };
+    }
+    const effectiveSecret = isLegacyKeyless ? KEYLESS_TRACKING_SEED : rawSecret;
+
+    const validUpdates = updates.items
+      .filter((i) => i.quantity > 0)
+      .map((i) => ({
+        productId: i.productId,
+        quantity: Math.max(1, Math.min(500, Math.floor(i.quantity))),
+      }));
     if (validUpdates.length === 0) {
       return { ok: false, error: 'يجب الإبقاء على منتج واحد على الأقل، أو إلغاء الطلب بالكامل.' };
     }
@@ -1490,13 +3364,30 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         return updated ? { ...oldItem, quantity: updated.quantity } : null;
       })
       .filter((x): x is OrderItem => x !== null);
+    if (nextItems.length === 0) {
+      return { ok: false, error: 'يجب الإبقاء على صنف واحد على الأقل من أصناف الطلب.' };
+    }
 
+    const actionId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextActionCount = (order.customerActionCount ?? 0) + 1;
+    const trackingKey =
+      order.trackingKey || (await deriveOrderTrackingKey(order.orderNumber, phoneClean, effectiveSecret));
+    const actionProof = await deriveOrderActionProof(
+      order.orderNumber,
+      phoneClean,
+      effectiveSecret,
+      nextActionCount
+    );
     const updatedOrder: Order = {
       ...order,
       detailedAddress: updates.detailedAddress.trim() || order.detailedAddress,
       landmark: updates.landmark.trim() || order.landmark,
       notes: updates.notes.trim(),
       items: nextItems,
+      trackingKey,
+      actionAuthHash: actionProof,
+      customerActionCount: nextActionCount,
+      lastCustomerActionId: actionId,
       history: [
         ...order.history,
         {
@@ -1510,8 +3401,6 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ],
     };
 
-    const trackingKey = `${order.orderNumber.toUpperCase()}_${phoneClean}`;
-    const actionId = `act-${Date.now()}`;
     try {
       const batch = writeBatch(db);
       batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
@@ -1520,19 +3409,39 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         orderId: order.id,
         orderNumber: order.orderNumber,
         customerPhone: phoneClean,
+        trackingKey,
+        actionProof,
         actionType: 'edit',
         payload: { modified: true },
         createdAt: serverTimestamp(),
       });
       await batch.commit();
+      saveOrderAccessLocal(
+        order.orderNumber,
+        phoneClean,
+        effectiveSecret === KEYLESS_TRACKING_SEED ? undefined : effectiveSecret
+      );
       setTrackedOrdersCache((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
       return { ok: true };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `order_tracking/${trackingKey}`);
+      const code = (error as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        return {
+          ok: false,
+          error:
+            'يرجى الانتظار 15 ثانية قبل إرسال تعديل جديد، أو تأكد من أن الطلب لم يدخل مرحلة التجهيز.',
+        };
+      }
+      return { ok: false, error: 'تعذر حفظ تعديل الطلب حاليًا، يرجى المحاولة لاحقًا.' };
     }
   };
 
-  const customerCancelOrder = async (orderId: string, phone: string, reason: string) => {
+  const customerCancelOrder = async (
+    orderId: string,
+    phone: string,
+    reason: string,
+    customerSecret?: string
+  ) => {
     if (!settings.allowCustomerOrderCancel) {
       return { ok: false, error: 'خاصية إلغاء الطلبات غير مفعلة حاليًا، يرجى التواصل عبر واتساب' };
     }
@@ -1544,11 +3453,44 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (order.status !== 'طلب جديد' && order.status !== 'تم التأكيد') {
       return { ok: false, error: 'لا يمكن إلغاء الطلب بعد بدء مرحلة التجهيز' };
     }
+    const rawSecret = normalizeTrackingSecret(
+      customerSecret || getSavedOrderSecret(order.orderNumber, phoneClean) || ''
+    );
+    const keylessKey = await deriveKeylessOrderTrackingKey(order.orderNumber, phoneClean);
+    const isLegacyKeyless = order.trackingKey === keylessKey;
+    if (!isLegacyKeyless && rawSecret.length < 8) {
+      return {
+        ok: false,
+        error: 'يلزم إدخال كود التتبع السري الخاص بالطلب لتأكيد الملكية وإلغائه.',
+      };
+    }
+    const expectedKey = isLegacyKeyless
+      ? keylessKey
+      : await deriveOrderTrackingKey(order.orderNumber, phoneClean, rawSecret);
+    if (order.trackingKey && order.trackingKey !== expectedKey) {
+      return { ok: false, error: 'كود التتبع السري المدخل غير صحيح لهذا الطلب.' };
+    }
+    const effectiveSecret = isLegacyKeyless ? KEYLESS_TRACKING_SEED : rawSecret;
+
     const cleanReason = reason.trim() || 'إلغاء من قبل العميل';
+    const actionId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextActionCount = (order.customerActionCount ?? 0) + 1;
+    const trackingKey =
+      order.trackingKey || (await deriveOrderTrackingKey(order.orderNumber, phoneClean, effectiveSecret));
+    const actionProof = await deriveOrderActionProof(
+      order.orderNumber,
+      phoneClean,
+      effectiveSecret,
+      nextActionCount
+    );
     const updatedOrder: Order = {
       ...order,
       status: 'ملغي',
       cancellationReason: cleanReason,
+      trackingKey,
+      actionAuthHash: actionProof,
+      customerActionCount: nextActionCount,
+      lastCustomerActionId: actionId,
       history: [
         ...order.history,
         {
@@ -1562,8 +3504,6 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ],
     };
 
-    const trackingKey = `${order.orderNumber.toUpperCase()}_${phoneClean}`;
-    const actionId = `act-${Date.now()}`;
     try {
       const batch = writeBatch(db);
       batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
@@ -1572,29 +3512,79 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         orderId: order.id,
         orderNumber: order.orderNumber,
         customerPhone: phoneClean,
+        trackingKey,
+        actionProof,
         actionType: 'cancel',
         payload: { reason: cleanReason },
         createdAt: serverTimestamp(),
       });
       await batch.commit();
+      saveOrderAccessLocal(
+        order.orderNumber,
+        phoneClean,
+        effectiveSecret === KEYLESS_TRACKING_SEED ? undefined : effectiveSecret
+      );
       setTrackedOrdersCache((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
       return { ok: true };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `order_tracking/${trackingKey}`);
+      const code = (error as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        return {
+          ok: false,
+          error:
+            'يرجى الانتظار 15 ثانية قبل إرسال إجراء جديد، أو تواصل عبر واتساب لإلغاء الطلب.',
+        };
+      }
+      return { ok: false, error: 'تعذر إلغاء الطلب حاليًا، يرجى المحاولة لاحقًا.' };
     }
   };
 
-  const customerRespondSubstitute = (
+  const customerRespondSubstitute = async (
     orderId: string,
     productId: string,
-    decision: 'accepted' | 'rejected'
-  ) => {
+    decision: 'accepted' | 'rejected',
+    customerSecret?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const order = [...orders, ...trackedOrdersCache].find((o) => o.id === orderId);
-    if (!order) return;
+    if (!order) return { ok: false, error: 'لم يتم العثور على الطلب' };
+    const phoneClean = order.customerPhone.replace(/[^0-9]/g, '');
+    const rawSecret = normalizeTrackingSecret(
+      customerSecret || getSavedOrderSecret(order.orderNumber, phoneClean) || ''
+    );
+    const keylessKey = await deriveKeylessOrderTrackingKey(order.orderNumber, phoneClean);
+    const isLegacyKeyless = order.trackingKey === keylessKey;
+    if (!isLegacyKeyless && rawSecret.length < 8) {
+      return {
+        ok: false,
+        error: 'يلزم إدخال كود التتبع السري الخاص بالطلب لتأكيد الرد على البديل.',
+      };
+    }
+    const expectedKey = isLegacyKeyless
+      ? keylessKey
+      : await deriveOrderTrackingKey(order.orderNumber, phoneClean, rawSecret);
+    if (order.trackingKey && order.trackingKey !== expectedKey) {
+      return { ok: false, error: 'كود التتبع السري المدخل غير صحيح لهذا الطلب.' };
+    }
+    const effectiveSecret = isLegacyKeyless ? KEYLESS_TRACKING_SEED : rawSecret;
+
     const targetItem = order.items.find((it) => it.productId === productId);
     const subName = targetItem?.substitute?.productName ?? '';
+    const actionId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const nextActionCount = (order.customerActionCount ?? 0) + 1;
+    const trackingKey =
+      order.trackingKey || (await deriveOrderTrackingKey(order.orderNumber, phoneClean, effectiveSecret));
+    const actionProof = await deriveOrderActionProof(
+      order.orderNumber,
+      phoneClean,
+      effectiveSecret,
+      nextActionCount
+    );
     const updatedOrder: Order = {
       ...order,
+      trackingKey,
+      actionAuthHash: actionProof,
+      customerActionCount: nextActionCount,
+      lastCustomerActionId: actionId,
       items: order.items.map((it) =>
         it.productId === productId && it.substitute
           ? { ...it, substitute: { ...it.substitute, status: decision } }
@@ -1616,28 +3606,39 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ],
     };
 
-    const phoneClean = order.customerPhone.replace(/[^0-9]/g, '');
-    const trackingKey = `${order.orderNumber.toUpperCase()}_${phoneClean}`;
-    const actionId = `act-${Date.now()}`;
-    void (async () => {
-      try {
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
-        batch.set(doc(db, 'order_customer_actions', actionId), {
-          id: actionId,
-          orderId: order.id,
-          orderNumber: order.orderNumber,
-          customerPhone: phoneClean,
-          actionType: 'substitute_response',
-          payload: { productId, decision },
-          createdAt: serverTimestamp(),
-        });
-        await batch.commit();
-        setTrackedOrdersCache((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `order_tracking/${trackingKey}`);
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
+      batch.set(doc(db, 'order_customer_actions', actionId), {
+        id: actionId,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        customerPhone: phoneClean,
+        trackingKey,
+        actionProof,
+        actionType: 'substitute_response',
+        payload: { productId, decision },
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+      saveOrderAccessLocal(
+        order.orderNumber,
+        phoneClean,
+        effectiveSecret === KEYLESS_TRACKING_SEED ? undefined : effectiveSecret
+      );
+      setTrackedOrdersCache((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+      return { ok: true };
+    } catch (error) {
+      const code = (error as { code?: string })?.code;
+      if (code === 'permission-denied') {
+        return {
+          ok: false,
+          error:
+            'يرجى الانتظار 15 ثانية قبل إرسال إجراء جديد، أو حاول مجددًا بعد لحظات.',
+        };
       }
-    })();
+      return { ok: false, error: 'تعذر تسجيل ردك على البديل حاليًا.' };
+    }
   };
 
   // ==================== Reviews, Complaints & Returns ====================
@@ -1801,7 +3802,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // ==================== Admin Actions (Cloud Synced) ====================
 
-  const updateOrderByStaff = (
+  const updateOrderByStaff = async (
     orderId: string,
     updates: {
       newStatus: OrderStatus;
@@ -1811,197 +3812,397 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       priceReviewedByStaff?: boolean;
       customerApprovedTotal?: boolean;
       cancellationReason?: string;
+      items?: OrderItem[];
+      deliveryFee?: number;
     }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    const target = orders.find((o) => o.id === orderId);
-    if (!actor || !target) return;
+    if (!actor) return { ok: false, error: 'يرجى تسجيل الدخول أولاً' };
+    if (actor.role !== 'owner' && !actor.permissions.manageOrders) {
+      return { ok: false, error: 'ليس لديك صلاحية تعديل الطلبات' };
+    }
+    if (updates.newStatus === 'ملغي' && actor.role !== 'owner' && !actor.permissions.cancelOrders) {
+      return { ok: false, error: 'ليس لديك صلاحية إلغاء الطلبات' };
+    }
 
-    const updatedOrder: Order = {
-      ...target,
-      status: updates.newStatus,
-      reviewedDiscount: updates.reviewedDiscount ?? target.reviewedDiscount,
-      reviewedTotal: updates.reviewedTotal ?? target.reviewedTotal,
-      priceReviewedByStaff: updates.priceReviewedByStaff ?? target.priceReviewedByStaff,
-      customerApprovedTotal: updates.customerApprovedTotal ?? target.customerApprovedTotal,
-      cancellationReason: updates.cancellationReason ?? target.cancellationReason,
-      history: [
-        ...target.history,
-        {
-          id: `h-${Date.now()}`,
-          oldStatus: target.status,
-          newStatus: updates.newStatus,
-          changedAt: new Date().toISOString(),
-          changedBy: actor.name,
-          notes: updates.notes.trim() || 'تحديث حالة الطلب من لوحة الإدارة',
-        },
-      ],
-    };
+    const ordRef = doc(db, 'orders', orderId);
+    const CONFIRMED_STATUSES: OrderStatus[] = [
+      'تم التأكيد',
+      'جاري التجهيز',
+      'خرج للتوصيل',
+      'تم التسليم',
+    ];
 
-    const trackingKey = `${target.orderNumber.toUpperCase()}_${target.customerPhone.replace(/[^0-9]/g, '')}`;
-    void (async () => {
-      try {
-        const ordRef = doc(db, 'orders', orderId);
-        const existingSnap = await getDoc(ordRef);
-        const existingServerCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(
+    try {
+      let oldStatusLabel: OrderStatus = updates.newStatus;
+      let orderNumberLabel = orderId;
+
+      await runTransaction(db, async (tx) => {
+        const freshSnap = await tx.get(ordRef);
+        if (!freshSnap.exists()) {
+          throw new Error('ORDER_NOT_FOUND');
+        }
+        const freshData = freshSnap.data() as Order & { serverCreatedAt?: unknown };
+        oldStatusLabel = freshData.status;
+        orderNumberLabel = freshData.orderNumber;
+
+        const rawItems =
+          updates.items !== undefined
+            ? updates.items.filter((i) => i.quantity > 0)
+            : freshData.items;
+        const nextDeliveryFee =
+          updates.deliveryFee !== undefined ? updates.deliveryFee : freshData.deliveryFee;
+        const nextDiscount = updates.reviewedDiscount ?? freshData.reviewedDiscount;
+
+        const oldQtyByProd = new Map<string, number>();
+        for (const it of freshData.items) {
+          oldQtyByProd.set(it.productId, (oldQtyByProd.get(it.productId) ?? 0) + it.quantity);
+        }
+        const qtyByProd = new Map<string, number>();
+        for (const it of rawItems) {
+          qtyByProd.set(it.productId, (qtyByProd.get(it.productId) ?? 0) + it.quantity);
+        }
+
+        const wasDeducted = freshData.stockDeducted === true;
+        const wasCounted = freshData.requestCounted === true;
+        const shouldDeductNow = !wasDeducted && CONFIRMED_STATUSES.includes(updates.newStatus);
+        const shouldRestoreNow = wasDeducted && updates.newStatus === 'ملغي';
+        const shouldAdjustDeltaNow =
+          wasDeducted && updates.newStatus !== 'ملغي' && updates.items !== undefined;
+        const shouldCountRequestNow = !wasCounted && updates.newStatus !== 'ملغي';
+        const needsCatalogPrices =
+          !freshData.priceReviewedByStaff || rawItems.some((it) => it.internalUnitPrice <= 0);
+
+        const allProdIds = Array.from(new Set([...oldQtyByProd.keys(), ...qtyByProd.keys()]));
+
+        // Read all referenced product documents, private pricing, and order_tracking BEFORE performing any writes
+        const prodSnaps = new Map<string, Product>();
+        const privatePriceSnaps = new Map<string, number>();
+        const shouldReadProducts =
+          shouldDeductNow ||
+          shouldRestoreNow ||
+          shouldAdjustDeltaNow ||
+          shouldCountRequestNow ||
+          needsCatalogPrices;
+        const trackingKey =
+          freshData.trackingKey ||
+          `${freshData.orderNumber.toUpperCase()}_${freshData.customerPhone.replace(/[^0-9]/g, '')}`;
+        const trackingRef = doc(db, 'order_tracking', trackingKey);
+        const [trackingSnap, prodDocSnaps, priceDocSnaps] = await Promise.all([
+          tx.get(trackingRef),
+          shouldReadProducts
+            ? Promise.all(allProdIds.map((pid) => tx.get(doc(db, 'products', pid))))
+            : Promise.resolve([]),
+          needsCatalogPrices
+            ? Promise.all(
+                allProdIds.map((pid) => tx.get(doc(db, 'product_pricing', pid)).catch(() => null))
+              )
+            : Promise.resolve([]),
+        ]);
+        prodDocSnaps.forEach((pSnap, idx) => {
+          if (pSnap.exists()) {
+            prodSnaps.set(allProdIds[idx], pSnap.data() as Product);
+          }
+        });
+        priceDocSnaps.forEach((prSnap, idx) => {
+          if (prSnap && prSnap.exists()) {
+            const pData = prSnap.data() as Partial<ProductPriceEntry>;
+            if (typeof pData.internalPrice === 'number' && Number.isFinite(pData.internalPrice)) {
+              privatePriceSnaps.set(allProdIds[idx], pData.internalPrice);
+            }
+          }
+        });
+        const liveTracking = trackingSnap.exists()
+          ? (trackingSnap.data() as Partial<Order>)
+          : undefined;
+
+        const cleanItems: OrderItem[] = rawItems.map((it) => {
+          const catalogProd = prodSnaps.get(it.productId);
+          const authoritativePrice =
+            privatePriceSnaps.get(it.productId) ??
+            (catalogProd && catalogProd.internalPrice > 0 ? catalogProd.internalPrice : undefined);
+          const preferCatalog = !freshData.priceReviewedByStaff && updates.items === undefined;
+          const resolvedUnitPrice = preferCatalog
+            ? authoritativePrice ?? catalogProd?.internalPrice ?? it.internalUnitPrice
+            : it.internalUnitPrice > 0
+            ? it.internalUnitPrice
+            : authoritativePrice ?? catalogProd?.internalPrice ?? it.internalUnitPrice;
+          return {
+            ...it,
+            quantity: Math.max(1, Math.min(500, Math.floor(it.quantity))),
+            internalUnitPrice: Math.max(0, Number(resolvedUnitPrice) || 0),
+          };
+        });
+        const internalSub = cleanItems.reduce(
+          (sum, it) => sum + it.internalUnitPrice * it.quantity,
+          0
+        );
+        const computedTotal = Math.max(0, internalSub - nextDiscount + nextDeliveryFee);
+        const nextReviewedTotal = updates.reviewedTotal ?? computedTotal;
+
+        const nextStockDeducted = shouldDeductNow
+          ? true
+          : shouldRestoreNow
+          ? false
+          : freshData.stockDeducted ?? false;
+        const nextRequestCounted = shouldCountRequestNow
+          ? true
+          : freshData.requestCounted ?? false;
+
+        const safeNotes = (updates.notes.trim() || 'تحديث حالة الطلب من لوحة الإدارة').slice(0, 400);
+        const safeChangedBy = (actor.name || 'موظف').slice(0, 120);
+        const safeCancelReason =
+          updates.cancellationReason !== undefined
+            ? updates.cancellationReason.trim().slice(0, 300)
+            : freshData.cancellationReason;
+        const nextHistory = [
+          ...freshData.history,
+          {
+            id: `h-${Date.now()}`,
+            oldStatus: freshData.status,
+            newStatus: updates.newStatus,
+            changedAt: new Date().toISOString(),
+            changedBy: safeChangedBy,
+            notes: safeNotes,
+          },
+        ].slice(-50);
+
+        const updatedOrder: Order = {
+          ...freshData,
+          items: cleanItems,
+          deliveryFee: Math.max(0, Number(nextDeliveryFee) || 0),
+          status: updates.newStatus,
+          reviewedDiscount: Math.max(0, Number(nextDiscount) || 0),
+          reviewedTotal: Math.max(0, Number(nextReviewedTotal) || 0),
+          priceReviewedByStaff: updates.priceReviewedByStaff ?? freshData.priceReviewedByStaff,
+          customerApprovedTotal:
+            updates.customerApprovedTotal ?? freshData.customerApprovedTotal,
+          cancellationReason: safeCancelReason,
+          stockDeducted: nextStockDeducted,
+          requestCounted: nextRequestCounted,
+          history: nextHistory,
+        };
+
+        // Apply atomic product inventory / requestCount updates (only allowed keys)
+        for (const pid of allProdIds) {
+          const pData = prodSnaps.get(pid);
+          if (!pData) continue;
+          const oldOrderedQty = oldQtyByProd.get(pid) ?? 0;
+          const newOrderedQty = qtyByProd.get(pid) ?? 0;
+
+          let nextQty = pData.stockQty;
+          let nextAvail = pData.availability;
+          let nextReqCount = pData.requestCount || 0;
+
+          if (shouldDeductNow) {
+            nextQty = Math.max(0, pData.stockQty - newOrderedQty);
+            nextAvail = computeProductAvailability(nextQty, pData.lowStockThreshold);
+          } else if (shouldRestoreNow) {
+            nextQty = pData.stockQty + oldOrderedQty;
+            nextAvail = computeProductAvailability(nextQty, pData.lowStockThreshold);
+          } else if (shouldAdjustDeltaNow) {
+            const delta = oldOrderedQty - newOrderedQty;
+            if (delta !== 0) {
+              nextQty = Math.max(0, pData.stockQty + delta);
+              nextAvail = computeProductAvailability(nextQty, pData.lowStockThreshold);
+            }
+          }
+
+          if (shouldCountRequestNow && newOrderedQty > 0) {
+            nextReqCount += 1;
+          }
+
+          if (
+            nextQty !== pData.stockQty ||
+            nextAvail !== pData.availability ||
+            nextReqCount !== (pData.requestCount || 0)
+          ) {
+            tx.update(doc(db, 'products', pid), {
+              stockQty: nextQty,
+              availability: nextAvail,
+              requestCount: nextReqCount,
+            });
+          }
+        }
+
+        const safeActionCount = Math.min(
+          10,
+          Math.max(
+            0,
+            Math.floor(
+              Math.max(liveTracking?.customerActionCount ?? 0, freshData.customerActionCount ?? 0)
+            )
+          )
+        );
+        const syncedOrder: Order = {
+          ...updatedOrder,
+          trackingKey,
+          actionAuthHash: liveTracking?.actionAuthHash ?? freshData.actionAuthHash,
+          customerActionCount: safeActionCount,
+          lastCustomerActionId: liveTracking?.lastCustomerActionId ?? freshData.lastCustomerActionId,
+        };
+
+        tx.set(
           ordRef,
-          stripUndefined({ ...updatedOrder, serverCreatedAt: existingServerCreatedAt })
+          stripUndefined({
+            ...syncedOrder,
+            serverCreatedAt: freshData.serverCreatedAt ?? serverTimestamp(),
+          })
         );
-        batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
-        await batch.commit();
-        await writeAuditLog(
-          actor,
-          'تحديث طلب',
-          `طلب ${target.orderNumber}: من (${target.status}) إلى (${updates.newStatus})`
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `orders/${orderId}`);
+        tx.set(trackingRef, buildTrackingPayload(syncedOrder));
+      });
+
+      await writeAuditLog(
+        actor,
+        'تحديث طلب',
+        `طلب ${orderNumberLabel}: من (${oldStatusLabel}) إلى (${updates.newStatus})`
+      );
+      return { ok: true };
+    } catch (error) {
+      if (error instanceof Error && error.message === 'ORDER_NOT_FOUND') {
+        return { ok: false, error: 'لم يتم العثور على الطلب في قاعدة البيانات' };
       }
-    })();
+      console.error('Order update error:', error);
+      const code = (error as { code?: string })?.code ?? '';
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      recordAppError({
+        source: 'order',
+        code: code || 'order_update_error',
+        messageAr: 'تعذر حفظ تعديل الطلب على الخادم',
+        details: rawMessage,
+      });
+      if (code === 'permission-denied' || rawMessage.includes('permission-denied')) {
+        return {
+          ok: false,
+          error: 'تعذر حفظ التحديث من قواعد الأمان (Firestore Rules). تأكد من نشر أحدث ملف firestore.rules.',
+        };
+      }
+      return {
+        ok: false,
+        error: 'تعذر حفظ تعديل الطلب على الخادم حاليًا، يرجى المحاولة مرة أخرى.',
+      };
+    }
   };
 
-  const updateOrderItemsAndFeeByStaff = (
+  const updateOrderItemsAndFeeByStaff = async (
     orderId: string,
     updates: {
       items: OrderItem[];
       deliveryFee: number;
       notes?: string;
     }
-  ) => {
-    const actor = currentStaff;
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = orders.find((o) => o.id === orderId);
-    if (!actor || !target) return;
-
-    const cleanItems = updates.items.filter((i) => i.quantity > 0);
-    const internalSub = cleanItems.reduce(
-      (sum, it) => sum + it.internalUnitPrice * it.quantity,
-      0
-    );
-    const nextReviewedTotal = Math.max(
-      0,
-      internalSub - target.reviewedDiscount + updates.deliveryFee
-    );
-    const updatedOrder: Order = {
-      ...target,
-      items: cleanItems,
+    if (!target) return { ok: false, error: 'الطلب غير موجود' };
+    return updateOrderByStaff(orderId, {
+      newStatus: target.status,
+      items: updates.items,
       deliveryFee: updates.deliveryFee,
-      reviewedTotal: nextReviewedTotal,
       priceReviewedByStaff: true,
-      history: [
-        ...target.history,
-        {
-          id: `h-${Date.now()}`,
-          oldStatus: target.status,
-          newStatus: target.status,
-          changedAt: new Date().toISOString(),
-          changedBy: actor.name,
-          notes:
-            updates.notes?.trim() ||
-            `تعديل بنود/أسعار الطلب أو رسوم التوصيل (${updates.deliveryFee} ج.م)`,
-        },
-      ],
-    };
-
-    const trackingKey = `${target.orderNumber.toUpperCase()}_${target.customerPhone.replace(/[^0-9]/g, '')}`;
-    void (async () => {
-      try {
-        const ordRef = doc(db, 'orders', orderId);
-        const existingSnap = await getDoc(ordRef);
-        const existingServerCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(
-          ordRef,
-          stripUndefined({ ...updatedOrder, serverCreatedAt: existingServerCreatedAt })
-        );
-        batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
-        await batch.commit();
-        await writeAuditLog(
-          actor,
-          'تعديل بنود وأسعار طلب',
-          `تعديل أصناف أو أسعار الطلب ${target.orderNumber}`
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `orders/${orderId}`);
-      }
-    })();
+      notes:
+        updates.notes?.trim() ||
+        `تعديل بنود/أسعار الطلب أو رسوم التوصيل (${updates.deliveryFee} ج.م)`,
+    });
   };
 
-  const proposeSubstituteItem = (
+  const proposeSubstituteItem = async (
     orderId: string,
     targetProductId: string,
     substituteProductId: string,
     note: string
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = orders.find((o) => o.id === orderId);
     const subProd = products.find((p) => p.id === substituteProductId);
-    if (!actor || !target || !subProd) return;
+    if (!actor || !target || !subProd) {
+      return { ok: false, error: 'لم يتم العثور على الطلب أو المنتج البديل.' };
+    }
 
-    const updatedOrder: Order = {
-      ...target,
-      items: target.items.map((it) =>
-        it.productId === targetProductId
-          ? {
-              ...it,
-              substitute: {
-                productId: subProd.id,
-                productName: subProd.name,
-                note: note.trim() || 'منتج بديل مقترح بانتظار موافقة العميل',
-                status: 'pending',
-              },
-            }
-          : it
-      ),
-      history: [
-        ...target.history,
-        {
-          id: `h-${Date.now()}`,
-          oldStatus: target.status,
-          newStatus: target.status,
-          changedAt: new Date().toISOString(),
-          changedBy: actor.name,
-          notes: `اقتراح منتج بديل: ${subProd.name} (بانتظار موافقة العميل)`,
-        },
-      ],
-    };
+    try {
+      const ordRef = doc(db, 'orders', orderId);
+      await runTransaction(db, async (tx) => {
+        const ordSnap = await tx.get(ordRef);
+        const freshOrder = ordSnap.exists()
+          ? (ordSnap.data() as Order & { serverCreatedAt?: unknown })
+          : target;
+        const trackingKey =
+          freshOrder.trackingKey ||
+          `${freshOrder.orderNumber.toUpperCase()}_${freshOrder.customerPhone.replace(/[^0-9]/g, '')}`;
+        const trackingRef = doc(db, 'order_tracking', trackingKey);
+        const trackingSnap = await tx.get(trackingRef);
+        const liveTracking = trackingSnap.exists()
+          ? (trackingSnap.data() as Partial<Order>)
+          : undefined;
 
-    const trackingKey = `${target.orderNumber.toUpperCase()}_${target.customerPhone.replace(/[^0-9]/g, '')}`;
-    void (async () => {
-      try {
-        const ordRef = doc(db, 'orders', orderId);
-        const existingSnap = await getDoc(ordRef);
-        const existingServerCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(
+        const updatedOrder: Order = {
+          ...freshOrder,
+          trackingKey,
+          actionAuthHash: liveTracking?.actionAuthHash ?? freshOrder.actionAuthHash,
+          customerActionCount: Math.max(
+            liveTracking?.customerActionCount ?? 0,
+            freshOrder.customerActionCount ?? 0
+          ),
+          lastCustomerActionId:
+            liveTracking?.lastCustomerActionId ?? freshOrder.lastCustomerActionId,
+          items: freshOrder.items.map((it) =>
+            it.productId === targetProductId
+              ? {
+                  ...it,
+                  substitute: {
+                    productId: subProd.id,
+                    productName: subProd.name,
+                    note: note.trim() || 'منتج بديل مقترح بانتظار موافقة العميل',
+                    status: 'pending',
+                  },
+                }
+              : it
+          ),
+          history: [
+            ...freshOrder.history,
+            {
+              id: `h-${Date.now()}`,
+              oldStatus: freshOrder.status,
+              newStatus: freshOrder.status,
+              changedAt: new Date().toISOString(),
+              changedBy: actor.name,
+              notes: `اقتراح منتج بديل: ${subProd.name} (بانتظار موافقة العميل)`,
+            },
+          ],
+        };
+
+        tx.set(
           ordRef,
-          stripUndefined({ ...updatedOrder, serverCreatedAt: existingServerCreatedAt })
+          stripUndefined({
+            ...updatedOrder,
+            serverCreatedAt:
+              (ordSnap.exists() ? ordSnap.data().serverCreatedAt : undefined) ??
+              serverTimestamp(),
+          })
         );
-        batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
-        await batch.commit();
-        await writeAuditLog(
-          actor,
-          'اقتراح بديل في طلب',
-          `اقترح بديلاً (${subProd.name}) على الطلب ${target.orderNumber}`
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `orders/${orderId}`);
-      }
-    })();
+        tx.set(trackingRef, buildTrackingPayload(updatedOrder));
+      });
+      await writeAuditLog(
+        actor,
+        'اقتراح بديل في طلب',
+        `اقترح بديلاً (${subProd.name}) على الطلب ${target.orderNumber}`
+      );
+      return { ok: true };
+    } catch (error) {
+      console.error('proposeSubstituteItem error:', error);
+      return { ok: false, error: classifyFirebaseError(error).messageAr };
+    }
   };
 
-  const saveProduct = (
+  const saveProduct = async (
     product: Omit<Product, 'id' | 'createdAt' | 'requestCount'> & { id?: string }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const mediaCheck = validateProductMediaSize(product.imageUrl, product.galleryImages);
+    if (!mediaCheck.ok) {
+      return { ok: false, error: mediaCheck.error };
+    }
+
     const existing = product.id ? products.find((p) => p.id === product.id) : undefined;
     const id = existing?.id ?? `prod-${Date.now()}`;
     const offerStart =
@@ -2011,10 +4212,36 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ? new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString()
         : product.offerExpiresAt;
 
+    const cleanColors = product.colorOptions
+      ?.map((c) => ({ name: c.name.trim(), hex: c.hex.trim() || '#0b347e' }))
+      .filter((c) => c.name.length > 0)
+      .slice(0, 12);
+    const cleanSizes = product.sizeOptions
+      ?.map((s) => ({
+        label: s.label.trim(),
+        ...(s.priceDelta && Number.isFinite(s.priceDelta) ? { priceDelta: Number(s.priceDelta) } : {}),
+      }))
+      .filter((s) => s.label.length > 0)
+      .slice(0, 12);
+    const cleanGallery = product.galleryImages
+      ?.map((img) => sanitizeImageForFirestore(img))
+      .filter((img): img is string => Boolean(img))
+      .slice(0, 6);
+
+    const realInternalPrice = Math.max(0, Number(product.internalPrice) || 0);
+    const showOnStore = Boolean(settingsRef.current.theme.showPricesOnStore);
+    const nowIso = new Date().toISOString();
+
     const fullProd: Product = stripUndefined({
       ...product,
       id,
-      createdAt: existing?.createdAt ?? new Date().toISOString(),
+      internalPrice: showOnStore ? realInternalPrice : 0,
+      unitOrSize: product.unitOrSize?.trim() || undefined,
+      details: product.details?.trim() || undefined,
+      colorOptions: cleanColors && cleanColors.length > 0 ? cleanColors : undefined,
+      sizeOptions: cleanSizes && cleanSizes.length > 0 ? cleanSizes : undefined,
+      galleryImages: cleanGallery && cleanGallery.length > 0 ? cleanGallery : undefined,
+      createdAt: existing?.createdAt ?? nowIso,
       requestCount: existing?.requestCount ?? 0,
       offerStartsAt: offerStart,
       offerExpiresAt: offerExpiry,
@@ -2022,358 +4249,989 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       originalImageUrl: undefined,
     });
 
-    void setDoc(doc(db, 'products', id), fullProd)
-      .then(() =>
-        writeAuditLog(
-          actor,
-          existing ? 'تعديل منتج' : 'إضافة منتج',
-          `${existing ? 'تحديث' : 'إنشاء'} المنتج: ${product.name}`
-        )
-      )
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, `products/${id}`));
+    const priceEntry: ProductPriceEntry = {
+      id,
+      internalPrice: realInternalPrice,
+      updatedAt: nowIso,
+    };
+
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'products', id), fullProd);
+      batch.set(doc(db, 'product_pricing', id), priceEntry);
+      await batch.commit();
+
+      setRawProducts((prev) => {
+        const existsInList = prev.some((p) => p.id === id);
+        const next = existsInList
+          ? prev.map((p) => (p.id === id ? fullProd : p))
+          : [fullProd, ...prev];
+        persistSnapshotToLocalCatalog({ products: next });
+        return next;
+      });
+      setPrivatePricingMap((prev) => ({ ...prev, [id]: realInternalPrice }));
+      await touchCatalogUpdatedAt();
+
+      await writeAuditLog(
+        actor,
+        existing ? 'تعديل منتج' : 'إضافة منتج',
+        `${existing ? 'تحديث' : 'إنشاء'} المنتج: ${product.name}`
+      );
+
+      if (
+        !existing ||
+        existing.internalPrice !== realInternalPrice ||
+        existing.stockQty !== fullProd.stockQty ||
+        existing.availability !== fullProd.availability
+      ) {
+        const logId = `psl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const logEntry = stripUndefined({
+          id: logId,
+          productId: id,
+          productName: fullProd.name.slice(0, 160),
+          oldPrice: existing?.internalPrice ?? realInternalPrice,
+          newPrice: realInternalPrice,
+          oldStock: existing?.stockQty ?? fullProd.stockQty,
+          newStock: fullProd.stockQty,
+          oldAvailability: existing?.availability ?? fullProd.availability,
+          newAvailability: fullProd.availability,
+          changedBy: actor.name.slice(0, 120),
+          changedAt: nowIso,
+          reason: existing ? 'تعديل يدوي من لوحة الإدارة' : 'إضافة منتج جديد',
+          serverTimestamp: serverTimestamp(),
+        });
+        await setDoc(doc(db, 'price_stock_logs', logId), logEntry).catch((e) =>
+          console.warn('Price/stock log notice:', e)
+        );
+      }
+
+      return { ok: true };
+    } catch (err) {
+      console.error('Failed saving product:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: `تعذر حفظ المنتج (${product.name})`,
+        details: err instanceof Error ? err.message : String(err),
+      });
+      if (classified.reason === 'quota_exceeded' || classified.reason === 'offline') {
+        return { ok: false, error: classified.messageAr };
+      }
+      const raw = err instanceof Error ? err.message : String(err);
+      return {
+        ok: false,
+        error: raw.includes('permission-denied')
+          ? 'ليس لديك صلاحية حفظ أو تعديل هذا المنتج.'
+          : 'تعذر حفظ المنتج حاليًا، يرجى التحقق من الصورة وحجمها ثم إعادة المحاولة.',
+      };
+    }
   };
 
-  const deleteProduct = (productId: string) => {
+  const submitMissingProductRequest = async (payload: {
+    productName: string;
+    mode: MissingProductMode;
+    unitOrSize?: string;
+    customerName?: string;
+    customerPhone?: string;
+    notes: string;
+    imageUrl?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanName = payload.productName.trim();
+    if (cleanName.length < 2) {
+      return { ok: false, error: 'يرجى كتابة اسم المنتج المطلوب بشكل واضح' };
+    }
+    const phoneClean = (payload.customerPhone || '').replace(/[^0-9]/g, '');
+    if (payload.mode !== 'suggest_only' && !/^01[0125][0-9]{8}$/.test(phoneClean)) {
+      return {
+        ok: false,
+        error: 'يرجى إدخال رقم هاتف مصري صحيح لنتواصل معك عند توفر الطلب',
+      };
+    }
+    if (phoneClean && !/^[0-9]{10,15}$/.test(phoneClean)) {
+      return { ok: false, error: 'رقم الهاتف غير صالح' };
+    }
+
+    const id = `mpr-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
+    const entry = stripUndefined({
+      id,
+      productName: cleanName.slice(0, 160),
+      normalizedName: normalizeMissingProductName(cleanName).slice(0, 160) || cleanName.slice(0, 160),
+      mode: payload.mode,
+      unitOrSize: payload.unitOrSize?.trim().slice(0, 80) || undefined,
+      customerName: payload.customerName?.trim().slice(0, 120) || undefined,
+      customerPhone: phoneClean || undefined,
+      notes: payload.notes.trim().slice(0, 600),
+      imageUrl: sanitizeImageForFirestore(payload.imageUrl),
+      status: 'جديد' as const,
+      occurrenceCount: 1,
+      createdAt: new Date().toISOString(),
+      serverCreatedAt: serverTimestamp(),
+    });
+
+    try {
+      await setDoc(doc(db, 'missing_product_requests', id), entry);
+      return { ok: true };
+    } catch (err) {
+      console.error('submitMissingProductRequest error:', err);
+      return { ok: false, error: 'تعذر إرسال الطلب حاليًا، يرجى المحاولة مرة أخرى.' };
+    }
+  };
+
+  const updateMissingProductStatus = async (
+    requestId: string,
+    status: MissingProductStatus,
+    adminReply?: string,
+    linkedProductId?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentStaff;
+    const target = missingProductRequests.find((r) => r.id === requestId);
+    if (!actor || !target) return { ok: false, error: 'الطلب غير موجود' };
+    try {
+      const refDoc = doc(db, 'missing_product_requests', requestId);
+      const snap = await getDoc(refDoc);
+      const serverCreatedAt = snap.exists()
+        ? snap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(
+        refDoc,
+        stripUndefined({
+          ...target,
+          status,
+          adminReply: adminReply !== undefined ? adminReply.trim() || undefined : target.adminReply,
+          linkedProductId: linkedProductId ?? target.linkedProductId,
+          updatedAt: new Date().toISOString(),
+          serverCreatedAt,
+        })
+      );
+      await writeAuditLog(
+        actor,
+        'تحديث طلب منتج ناقص',
+        `تحديث «${target.productName}» إلى حالة: ${status}`
+      );
+      return { ok: true };
+    } catch (err) {
+      console.error('updateMissingProductStatus error:', err);
+      return { ok: false, error: 'تعذر تحديث الحالة في قاعدة البيانات' };
+    }
+  };
+
+  const deleteMissingProductRequest = async (requestId: string): Promise<void> => {
     const actor = currentStaff;
     if (!actor) return;
-    const target = products.find((p) => p.id === productId);
-    void deleteDoc(doc(db, 'products', productId))
-      .then(() => writeAuditLog(actor, 'حذف منتج', `حذف المنتج: ${target?.name ?? productId}`))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `products/${productId}`));
+    await deleteDoc(doc(db, 'missing_product_requests', requestId)).catch((err) =>
+      console.warn('deleteMissingProductRequest notice:', err)
+    );
   };
 
-  const addCategory = (name: string, iconKey: ProductVisualKind = 'personalcare') => {
+  const submitStockAlert = async (payload: {
+    productId: string;
+    productName: string;
+    customerName: string;
+    customerPhone: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanName = payload.customerName.trim();
+    const phoneClean = payload.customerPhone.replace(/[^0-9]/g, '');
+    if (cleanName.length < 2) {
+      return { ok: false, error: 'يرجى كتابة اسمك للتواصل عند التوفر' };
+    }
+    if (!/^01[0125][0-9]{8}$/.test(phoneClean)) {
+      return { ok: false, error: 'يرجى إدخال رقم هاتف مصري صحيح مكون من 11 رقمًا' };
+    }
+    const id = `sal-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
+    try {
+      await setDoc(
+        doc(db, 'stock_alerts', id),
+        stripUndefined({
+          id,
+          productId: payload.productId,
+          productName: payload.productName.slice(0, 160),
+          customerName: cleanName.slice(0, 120),
+          customerPhone: phoneClean,
+          status: 'pending' as const,
+          createdAt: new Date().toISOString(),
+          serverCreatedAt: serverTimestamp(),
+        })
+      );
+      return { ok: true };
+    } catch (err) {
+      console.error('submitStockAlert error:', err);
+      return { ok: false, error: 'تعذر تسجيل تنبيه التوفر حاليًا.' };
+    }
+  };
+
+  const updateStockAlertStatus = async (alertId: string, status: 'pending' | 'notified') => {
+    const actor = currentStaff;
+    const target = stockAlerts.find((s) => s.id === alertId);
+    if (!actor || !target) return;
+    try {
+      const refDoc = doc(db, 'stock_alerts', alertId);
+      const snap = await getDoc(refDoc);
+      const serverCreatedAt = snap.exists()
+        ? snap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(
+        refDoc,
+        stripUndefined({
+          ...target,
+          status,
+          notifiedAt: status === 'notified' ? new Date().toISOString() : undefined,
+          serverCreatedAt,
+        })
+      );
+    } catch (err) {
+      console.warn('updateStockAlertStatus notice:', err);
+    }
+  };
+
+  const submitSiteFeedback = async (payload: {
+    customerName: string;
+    customerPhone?: string;
+    rating: number;
+    easeOfUseRating: number;
+    comment: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanName = payload.customerName.trim();
+    const cleanComment = payload.comment.trim();
+    const phoneClean = (payload.customerPhone || '').replace(/[^0-9]/g, '');
+    if (cleanName.length < 2 || cleanComment.length < 2) {
+      return { ok: false, error: 'يرجى كتابة الاسم والملاحظة قبل الإرسال' };
+    }
+    if (phoneClean && !/^[0-9]{10,15}$/.test(phoneClean)) {
+      return { ok: false, error: 'يرجى إدخال رقم هاتف صحيح أو تركه فارغًا' };
+    }
+    const id = `sfb-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
+    try {
+      await setDoc(
+        doc(db, 'site_feedback', id),
+        stripUndefined({
+          id,
+          customerName: cleanName.slice(0, 100),
+          customerPhone: phoneClean || undefined,
+          rating: Math.max(1, Math.min(5, Math.round(payload.rating))),
+          easeOfUseRating: Math.max(1, Math.min(5, Math.round(payload.easeOfUseRating))),
+          comment: cleanComment.slice(0, 1000),
+          status: 'new' as const,
+          createdAt: new Date().toISOString(),
+          serverCreatedAt: serverTimestamp(),
+        })
+      );
+      return { ok: true };
+    } catch (err) {
+      console.error('submitSiteFeedback error:', err);
+      return { ok: false, error: 'تعذر إرسال التقييم حاليًا، يرجى المحاولة مرة أخرى.' };
+    }
+  };
+
+  const markSiteFeedbackReviewed = async (feedbackId: string, adminNote?: string) => {
+    const actor = currentStaff;
+    const target = siteFeedback.find((f) => f.id === feedbackId);
+    if (!actor || !target) return;
+    try {
+      const refDoc = doc(db, 'site_feedback', feedbackId);
+      const snap = await getDoc(refDoc);
+      const serverCreatedAt = snap.exists()
+        ? snap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(
+        refDoc,
+        stripUndefined({
+          ...target,
+          status: 'reviewed' as const,
+          adminNote: adminNote !== undefined ? adminNote.trim() || undefined : target.adminNote,
+          serverCreatedAt,
+        })
+      );
+    } catch (err) {
+      console.warn('markSiteFeedbackReviewed notice:', err);
+    }
+  };
+
+  const deleteProduct = async (productId: string): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentStaff;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const target = products.find((p) => p.id === productId);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'products', productId));
+      batch.delete(doc(db, 'product_pricing', productId));
+      await batch.commit();
+
+      setRawProducts((prev) => {
+        const next = prev.filter((p) => p.id !== productId);
+        persistSnapshotToLocalCatalog({ products: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'حذف منتج', `حذف المنتج: ${target?.name ?? productId}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteProduct error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
+  };
+
+  const addCategory = async (
+    name: string,
+    iconKey: ProductVisualKind = 'personalcare'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const clean = name.trim();
-    if (!actor || !clean) return;
+    if (!actor || !clean) return { ok: false, error: 'اسم القسم مطلوب' };
     const id = `cat-${Date.now()}`;
     const cat: Category = { id, name: clean, sortOrder: categories.length + 1, iconKey };
-    void setDoc(doc(db, 'categories', id), stripUndefined(cat))
-      .then(() => writeAuditLog(actor, 'إضافة قسم', `أضاف قسم جديد: ${clean}`))
-      .catch((err) => handleFirestoreError(err, OperationType.CREATE, `categories/${id}`));
+    try {
+      await setDoc(doc(db, 'categories', id), stripUndefined(cat));
+      setCategories((prev) => {
+        const next = [...prev, cat].sort((a, b) => a.sortOrder - b.sortOrder);
+        persistSnapshotToLocalCatalog({ categories: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'إضافة قسم', `أضاف قسم جديد: ${clean}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('addCategory error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const renameCategory = (categoryId: string, newName: string) => {
+  const renameCategory = async (
+    categoryId: string,
+    newName: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const clean = newName.trim();
     const target = categories.find((c) => c.id === categoryId);
-    if (!actor || !clean || !target) return;
-    void setDoc(doc(db, 'categories', categoryId), stripUndefined({ ...target, name: clean }))
-      .then(() => writeAuditLog(actor, 'تعديل اسم قسم', `تغيير اسم القسم إلى: ${clean}`))
-      .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `categories/${categoryId}`));
+    if (!actor || !clean || !target) return { ok: false, error: 'بيانات القسم غير مكتملة' };
+    const nextCat: Category = { ...target, name: clean };
+    try {
+      await setDoc(doc(db, 'categories', categoryId), stripUndefined(nextCat));
+      setCategories((prev) => {
+        const next = prev.map((c) => (c.id === categoryId ? nextCat : c));
+        persistSnapshotToLocalCatalog({ categories: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'تعديل اسم قسم', `تغيير اسم القسم إلى: ${clean}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('renameCategory error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const updateCategoryDetails = (
+  const updateCategoryDetails = async (
     categoryId: string,
     updates: { name?: string; iconKey?: ProductVisualKind }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = categories.find((c) => c.id === categoryId);
-    if (!actor || !target) return;
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على القسم' };
     const nextCat: Category = {
       ...target,
       name: updates.name !== undefined && updates.name.trim() ? updates.name.trim() : target.name,
       iconKey: updates.iconKey ?? target.iconKey,
     };
-    void setDoc(doc(db, 'categories', categoryId), stripUndefined(nextCat))
-      .then(() => writeAuditLog(actor, 'تحديث القسم', `تحديث بيانات أو أيقونة القسم (${categoryId})`))
-      .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `categories/${categoryId}`));
+    try {
+      await setDoc(doc(db, 'categories', categoryId), stripUndefined(nextCat));
+      setCategories((prev) => {
+        const next = prev.map((c) => (c.id === categoryId ? nextCat : c));
+        persistSnapshotToLocalCatalog({ categories: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'تحديث القسم', `تحديث بيانات أو أيقونة القسم (${categoryId})`);
+      return { ok: true };
+    } catch (err) {
+      console.error('updateCategoryDetails error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const moveCategory = (categoryId: string, direction: 'up' | 'down') => {
+  const moveCategory = async (
+    categoryId: string,
+    direction: 'up' | 'down'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const sorted = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
     const idx = sorted.findIndex((c) => c.id === categoryId);
     const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return { ok: true };
     const tmp = sorted[idx];
     sorted[idx] = sorted[swapIdx];
     sorted[swapIdx] = tmp;
 
+    const reordered = sorted.map((c, i) => stripUndefined({ ...c, sortOrder: i + 1 }));
     const batch = writeBatch(db);
-    sorted.forEach((c, i) => {
-      batch.set(doc(db, 'categories', c.id), stripUndefined({ ...c, sortOrder: i + 1 }));
+    reordered.forEach((c) => {
+      batch.set(doc(db, 'categories', c.id), c);
     });
-    void batch
-      .commit()
-      .then(() => writeAuditLog(actor, 'ترتيب الأقسام', `إعادة ترتيب قسم ${tmp.name}`))
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'categories'));
+    try {
+      await batch.commit();
+      setCategories(reordered);
+      persistSnapshotToLocalCatalog({ categories: reordered });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'ترتيب الأقسام', `إعادة ترتيب قسم ${tmp.name}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('moveCategory error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const deleteCategory = (categoryId: string) => {
+  const deleteCategory = async (categoryId: string): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const target = categories.find((c) => c.id === categoryId);
-    void deleteDoc(doc(db, 'categories', categoryId))
-      .then(() => writeAuditLog(actor, 'حذف قسم', `حذف القسم: ${target?.name ?? categoryId}`))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `categories/${categoryId}`));
+    try {
+      await deleteDoc(doc(db, 'categories', categoryId));
+      setCategories((prev) => {
+        const next = prev.filter((c) => c.id !== categoryId);
+        persistSnapshotToLocalCatalog({ categories: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'حذف قسم', `حذف القسم: ${target?.name ?? categoryId}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteCategory error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const saveBanner = (banner: Banner) => {
+  const saveBanner = async (banner: Banner): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    const clean = stripUndefined({
-      ...banner,
-      imageUrl: sanitizeImageForFirestore(banner.imageUrl),
-    });
-    void setDoc(doc(db, 'banners', banner.id), clean)
-      .then(() => writeAuditLog(actor, 'تعديل بانر', `حدّث البانر: ${banner.title}`))
-      .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `banners/${banner.id}`));
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const clean = stripUndefined(
+      normalizeBannerCopy({
+        ...banner,
+        imageUrl: sanitizeImageForFirestore(banner.imageUrl),
+      })
+    );
+    try {
+      await setDoc(doc(db, 'banners', banner.id), clean);
+      setBanners((prev) => {
+        const next = prev.map((b) => (b.id === clean.id ? clean : b));
+        saveCachedBanners(next);
+        persistSnapshotToLocalCatalog({ banners: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'تعديل بانر', `حدّث البانر: ${clean.title}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('saveBanner error:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: `تعذر حفظ البانر (${banner.title})`,
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, error: classified.messageAr };
+    }
   };
 
-  const addBanner = (banner: Omit<Banner, 'id' | 'sortOrder'>) => {
+  const addBanner = async (
+    banner: Omit<Banner, 'id' | 'sortOrder'>
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const id = `ban-${Date.now()}`;
-    const clean: Banner = stripUndefined({
-      ...banner,
-      id,
-      sortOrder: banners.length + 1,
-      imageUrl: sanitizeImageForFirestore(banner.imageUrl),
-    });
-    void setDoc(doc(db, 'banners', id), clean)
-      .then(() => writeAuditLog(actor, 'إضافة بانر', `أضاف بانر جديد: ${banner.title}`))
-      .catch((err) => handleFirestoreError(err, OperationType.CREATE, `banners/${id}`));
+    const clean: Banner = stripUndefined(
+      normalizeBannerCopy({
+        ...banner,
+        id,
+        sortOrder: banners.length + 1,
+        imageUrl: sanitizeImageForFirestore(banner.imageUrl),
+      })
+    );
+    try {
+      await setDoc(doc(db, 'banners', id), clean);
+      setBanners((prev) => {
+        const next = [...prev, clean];
+        saveCachedBanners(next);
+        persistSnapshotToLocalCatalog({ banners: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'إضافة بانر', `أضاف بانر جديد: ${clean.title}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('addBanner error:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: `تعذر إضافة البانر (${banner.title})`,
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, error: classified.messageAr };
+    }
   };
 
-  const deleteBanner = (bannerId: string) => {
+  const deleteBanner = async (bannerId: string): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const target = banners.find((b) => b.id === bannerId);
-    void deleteDoc(doc(db, 'banners', bannerId))
-      .then(() => writeAuditLog(actor, 'حذف بانر', `حذف البانر: ${target?.title ?? bannerId}`))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `banners/${bannerId}`));
+    try {
+      await deleteDoc(doc(db, 'banners', bannerId));
+      setBanners((prev) => {
+        const next = prev.filter((b) => b.id !== bannerId);
+        saveCachedBanners(next);
+        persistSnapshotToLocalCatalog({ banners: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'حذف بانر', `حذف البانر: ${target?.title ?? bannerId}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteBanner error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const moveBanner = (bannerId: string, direction: 'up' | 'down') => {
+  const moveBanner = async (
+    bannerId: string,
+    direction: 'up' | 'down'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const sorted = [...banners].sort((a, b) => a.sortOrder - b.sortOrder);
     const idx = sorted.findIndex((b) => b.id === bannerId);
     const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return;
+    if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return { ok: true };
     const temp = sorted[idx];
     sorted[idx] = sorted[swapIdx];
     sorted[swapIdx] = temp;
 
+    const reordered = sorted.map((b, i) => stripUndefined({ ...b, sortOrder: i + 1 }));
     const batch = writeBatch(db);
-    sorted.forEach((b, i) => {
-      batch.set(doc(db, 'banners', b.id), stripUndefined({ ...b, sortOrder: i + 1 }));
+    reordered.forEach((b) => {
+      batch.set(doc(db, 'banners', b.id), b);
     });
-    void batch
-      .commit()
-      .then(() => writeAuditLog(actor, 'إعادة ترتيب البانرات', `تغيير ترتيب البانر ${temp.title}`))
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'banners'));
+    try {
+      await batch.commit();
+      setBanners(reordered);
+      saveCachedBanners(reordered);
+      persistSnapshotToLocalCatalog({ banners: reordered });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'إعادة ترتيب البانرات', `تغيير ترتيب البانر ${temp.title}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('moveBanner error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const renewBannerOfferThreeDays = (bannerId: string) => {
+  const renewBannerOfferThreeDays = async (
+    bannerId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = banners.find((b) => b.id === bannerId);
-    if (!actor || !target) return;
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على البانر' };
     const nowIso = new Date().toISOString();
     const nextExpiry = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
-    const nextBanner: Banner = stripUndefined({
-      ...target,
-      isOfferBanner: true,
-      isActive: true,
-      offerStartsAt: nowIso,
-      offerExpiresAt: nextExpiry,
-    });
-    void setDoc(doc(db, 'banners', bannerId), nextBanner)
-      .then(() => writeAuditLog(actor, 'تجديد عرض البانر', 'تجديد مدة عرض البانر لـ 3 أيام إضافية'))
-      .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `banners/${bannerId}`));
+    const nextBanner: Banner = stripUndefined(
+      normalizeBannerCopy({
+        ...target,
+        isOfferBanner: true,
+        isActive: true,
+        offerStartsAt: nowIso,
+        offerExpiresAt: nextExpiry,
+      })
+    );
+    try {
+      await setDoc(doc(db, 'banners', bannerId), nextBanner);
+      setBanners((prev) => {
+        const next = prev.map((b) => (b.id === bannerId ? nextBanner : b));
+        saveCachedBanners(next);
+        persistSnapshotToLocalCatalog({ banners: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'تجديد عرض البانر', 'تجديد مدة عرض البانر لـ 3 أيام إضافية');
+      return { ok: true };
+    } catch (err) {
+      console.error('renewBannerOfferThreeDays error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const renewProductOfferThreeDays = (productId: string) => {
+  const renewProductOfferThreeDays = async (
+    productId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = products.find((p) => p.id === productId);
-    if (!actor || !target) return;
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على المنتج' };
     const nowIso = new Date().toISOString();
     const nextExpiry = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
-    const nextProd: Product = stripUndefined({
-      ...target,
-      isOffer: true,
-      offerStartsAt: nowIso,
-      offerExpiresAt: nextExpiry,
-      originalImageUrl: undefined,
-    });
-    void setDoc(doc(db, 'products', productId), nextProd)
-      .then(() => writeAuditLog(actor, 'تجديد عرض منتج', 'تفعيل وتجديد عرض 3 أيام على المنتج'))
-      .catch((err) => handleFirestoreError(err, OperationType.UPDATE, `products/${productId}`));
+    try {
+      await updateDoc(doc(db, 'products', productId), {
+        isOffer: true,
+        offerStartsAt: nowIso,
+        offerExpiresAt: nextExpiry,
+      });
+      setRawProducts((prev) => {
+        const next = prev.map((p) =>
+          p.id === productId
+            ? { ...p, isOffer: true, offerStartsAt: nowIso, offerExpiresAt: nextExpiry }
+            : p
+        );
+        persistSnapshotToLocalCatalog({ products: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'تجديد عرض منتج', 'تفعيل وتجديد عرض 3 أيام على المنتج');
+      return { ok: true };
+    } catch (err) {
+      console.error('renewProductOfferThreeDays error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const applyBulkOffer = (payload: {
+  const applyBulkOffer = async (payload: {
     productIds: string[];
     startsAt: string;
     expiresAt: string;
     active: boolean;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor || payload.productIds.length === 0) return;
+    if (!actor || payload.productIds.length === 0) {
+      return { ok: false, error: 'يرجى تحديد منتجات لتطبيق العرض' };
+    }
     const idSet = new Set(payload.productIds);
-    const batch = writeBatch(db);
-    products
+    const ops = products
       .filter((p) => idSet.has(p.id))
-      .forEach((p) => {
-        batch.set(
+      .map((p) => (batch: WriteBatch) => {
+        batch.update(
           doc(db, 'products', p.id),
           stripUndefined({
-            ...p,
             isOffer: payload.active,
             offerStartsAt: payload.active ? payload.startsAt : p.offerStartsAt,
             offerExpiresAt: payload.active ? payload.expiresAt : p.offerExpiresAt,
-            originalImageUrl: undefined,
           })
         );
       });
-    void batch
-      .commit()
-      .then(() =>
-        writeAuditLog(
-          actor,
-          'إدارة عروض جماعية',
-          `${payload.active ? 'تفعيل عرض على' : 'إيقاف عرض'} (${payload.productIds.length}) منتجات`
-        )
-      )
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'products'));
+    try {
+      await commitBatchedOps(ops);
+      setRawProducts((prev) => {
+        const next = prev.map((p) =>
+          idSet.has(p.id)
+            ? {
+                ...p,
+                isOffer: payload.active,
+                offerStartsAt: payload.active ? payload.startsAt : p.offerStartsAt,
+                offerExpiresAt: payload.active ? payload.expiresAt : p.offerExpiresAt,
+              }
+            : p
+        );
+        persistSnapshotToLocalCatalog({ products: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(
+        actor,
+        'إدارة عروض جماعية',
+        `${payload.active ? 'تفعيل عرض على' : 'إيقاف عرض'} (${payload.productIds.length}) منتجات`
+      );
+      return { ok: true };
+    } catch (err) {
+      console.error('applyBulkOffer error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const saveCoupon = (coupon: Coupon) => {
+  const saveCoupon = async (coupon: Coupon): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const codeKey = coupon.code.trim().toUpperCase();
     const clean: Coupon = stripUndefined({ ...coupon, id: codeKey, code: codeKey });
-    void setDoc(doc(db, 'coupons', codeKey), clean)
-      .then(() => writeAuditLog(actor, 'إدارة الكوبونات', `حفظ الكوبون: ${codeKey}`))
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, `coupons/${codeKey}`));
+    try {
+      await setDoc(doc(db, 'coupons', codeKey), clean);
+      await writeAuditLog(actor, 'إدارة الكوبونات', `حفظ الكوبون: ${codeKey}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('saveCoupon error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const deleteCoupon = (couponId: string) => {
+  const deleteCoupon = async (couponId: string): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const target = coupons.find((c) => c.id === couponId || c.code === couponId);
     const docId = target?.code.toUpperCase() || couponId;
-    void deleteDoc(doc(db, 'coupons', docId))
-      .then(() => writeAuditLog(actor, 'حذف كوبون', `تم حذف كوبون خصم (${docId})`))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `coupons/${docId}`));
+    try {
+      await deleteDoc(doc(db, 'coupons', docId));
+      await writeAuditLog(actor, 'حذف كوبون', `تم حذف كوبون خصم (${docId})`);
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteCoupon error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const saveZone = (zone: DeliveryZone) => {
+  const saveZone = async (zone: DeliveryZone): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    void setDoc(doc(db, 'zones', zone.id), stripUndefined(zone))
-      .then(() => writeAuditLog(actor, 'إعدادات مناطق التوصيل', `حفظ منطقة: ${zone.name}`))
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, `zones/${zone.id}`));
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const clean = stripUndefined(zone);
+    try {
+      await setDoc(doc(db, 'zones', zone.id), clean);
+      setZones((prev) => {
+        const exists = prev.some((z) => z.id === zone.id);
+        const next = exists ? prev.map((z) => (z.id === zone.id ? clean : z)) : [...prev, clean];
+        persistSnapshotToLocalCatalog({ zones: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'إعدادات مناطق التوصيل', `حفظ منطقة: ${zone.name}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('saveZone error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const deleteZone = (zoneId: string) => {
+  const deleteZone = async (zoneId: string): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    void deleteDoc(doc(db, 'zones', zoneId))
-      .then(() => writeAuditLog(actor, 'حذف منطقة توصيل', 'تم حذف منطقة التوصيل'))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `zones/${zoneId}`));
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    try {
+      await deleteDoc(doc(db, 'zones', zoneId));
+      setZones((prev) => {
+        const next = prev.filter((z) => z.id !== zoneId);
+        persistSnapshotToLocalCatalog({ zones: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'حذف منطقة توصيل', 'تم حذف منطقة التوصيل');
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteZone error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const updateSettings = (partial: Partial<StoreSettings>) => {
+  const updateSettings = async (
+    partial: Partial<StoreSettings>
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    const nextSettings: StoreSettings = stripUndefined({
-      ...settings,
-      ...partial,
-      brandLogoUrl:
-        partial.brandLogoUrl !== undefined
-          ? sanitizeImageForFirestore(partial.brandLogoUrl) || INITIAL_SETTINGS.brandLogoUrl
-          : settings.brandLogoUrl,
-      socialLinks: partial.socialLinks
-        ? { ...settings.socialLinks, ...partial.socialLinks }
-        : settings.socialLinks,
-      theme: partial.theme ? { ...settings.theme, ...partial.theme } : settings.theme,
-      copy: partial.copy ? { ...settings.copy, ...partial.copy } : settings.copy,
-    });
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const current = settingsRef.current;
+    const nowIso = new Date().toISOString();
+    const nextSettings: StoreSettings = stripUndefined(
+      mergeSettingsWithDefaults({
+        ...current,
+        ...partial,
+        catalogUpdatedAt: partial.catalogUpdatedAt ?? nowIso,
+        brandLogoUrl:
+          partial.brandLogoUrl !== undefined
+            ? sanitizeImageForFirestore(partial.brandLogoUrl) || INITIAL_SETTINGS.brandLogoUrl
+            : current.brandLogoUrl,
+        businessHours: partial.businessHours
+          ? { ...current.businessHours, ...partial.businessHours }
+          : current.businessHours,
+        socialLinks: partial.socialLinks
+          ? { ...current.socialLinks, ...partial.socialLinks }
+          : current.socialLinks,
+        theme: partial.theme ? { ...current.theme, ...partial.theme } : current.theme,
+        copy: partial.copy ? { ...current.copy, ...partial.copy } : current.copy,
+      })
+    );
+
+    settingsRef.current = nextSettings;
     setSettings(nextSettings);
-    void setDoc(doc(db, 'settings', 'store'), nextSettings)
-      .then(() =>
-        writeAuditLog(
-          actor,
-          'تحديث إعدادات المعرض',
-          'تعديل الإعدادات العامة أو وضع الصيانة أو الشكل والنصوص'
+    saveCachedSettings(nextSettings);
+    persistSnapshotToLocalCatalog({
+      settings: nextSettings,
+      catalogUpdatedAt: nextSettings.catalogUpdatedAt,
+      syncedAt: Date.now(),
+    });
+
+    // Immediate flush for discrete toggles/layout/logo/theme changes; coalesce rapid text input keystrokes
+    const immediateControlKeys: ReadonlyArray<keyof StoreSettings> = [
+      'isMaintenanceMode',
+      'isAcceptingOrders',
+      'autoBackupEnabled',
+      'autoBackupIntervalHours',
+      'brandLogoUrl',
+      'homeSectionOrder',
+      'allowCustomerOrderEdit',
+      'allowCustomerOrderCancel',
+      'allowProductReviews',
+      'splashEnabled',
+      'businessHours',
+      'delayedOrderThresholdMinutes',
+      'maintenanceAllowTracking',
+      'maintenanceAllowWhatsApp',
+    ];
+    const hasImmediateControlKey = immediateControlKeys.some((k) => partial[k] !== undefined);
+    const nonTopNoticeThemeChanged = Boolean(
+      partial.theme &&
+        (Object.keys(partial.theme) as Array<keyof SiteThemeConfig>).some(
+          (k) => k !== 'topNoticeText' && partial.theme![k] !== current.theme[k]
         )
-      )
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, 'settings/store'));
+    );
+    const showPricesChanged = Boolean(
+      partial.theme?.showPricesOnStore !== undefined &&
+        partial.theme.showPricesOnStore !== current.theme.showPricesOnStore &&
+        (actor.role === 'owner' || actor.permissions.manageProducts)
+    );
+
+    if (!hasImmediateControlKey && !nonTopNoticeThemeChanged && !showPricesChanged) {
+      pendingSettingsAuditActorRef.current = actor;
+      return new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        pendingSettingsWaitersRef.current.push(resolve);
+        if (settingsDebounceTimerRef.current !== null) {
+          window.clearTimeout(settingsDebounceTimerRef.current);
+        }
+        settingsDebounceTimerRef.current = window.setTimeout(() => {
+          settingsDebounceTimerRef.current = null;
+          void flushPendingDebouncedSettings();
+        }, 650);
+      });
+    }
+
+    if (settingsDebounceTimerRef.current !== null) {
+      window.clearTimeout(settingsDebounceTimerRef.current);
+      settingsDebounceTimerRef.current = null;
+    }
+    const pendingWaiters = pendingSettingsWaitersRef.current;
+    pendingSettingsWaitersRef.current = [];
+    pendingSettingsAuditActorRef.current = null;
+
+    const flushRes = await writeSettingsDocSerialized(actor);
+    pendingWaiters.forEach((resolve) => resolve(flushRes));
+    if (!flushRes.ok) {
+      return flushRes;
+    }
+
+    if (showPricesChanged) {
+      const showPrices = Boolean(partial.theme?.showPricesOnStore);
+      const priceSyncOps = rawProducts.map((p) => (batch: WriteBatch) => {
+        const resolvedPrice =
+          privatePricingMap[p.id] !== undefined ? privatePricingMap[p.id] : p.internalPrice;
+        batch.update(doc(db, 'products', p.id), {
+          internalPrice: showPrices ? resolvedPrice : 0,
+        });
+      });
+      if (priceSyncOps.length > 0) {
+        await commitBatchedOps(priceSyncOps).catch((syncErr) => {
+          console.warn('Public price visibility sync notice:', syncErr);
+          recordAppError({
+            source: 'firestore',
+            code: (syncErr as { code?: string })?.code,
+            messageAr: 'تعذر مزامنة إظهار/إخفاء الأسعار لكل المنتجات',
+            details: syncErr instanceof Error ? syncErr.message : String(syncErr),
+          });
+        });
+      }
+    }
+
+    return { ok: true };
   };
 
-  const saveFaq = (faq: FaqItem) => {
+  const saveFaq = async (faq: FaqItem): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    void setDoc(doc(db, 'faqs', faq.id), stripUndefined(faq))
-      .then(() => writeAuditLog(actor, 'إدارة الأسئلة الشائعة', `حفظ سؤال: ${faq.question}`))
-      .catch((err) => handleFirestoreError(err, OperationType.WRITE, `faqs/${faq.id}`));
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const clean = stripUndefined(faq);
+    try {
+      await setDoc(doc(db, 'faqs', faq.id), clean);
+      setFaqs((prev) => {
+        const exists = prev.some((f) => f.id === faq.id);
+        const next = exists ? prev.map((f) => (f.id === faq.id ? clean : f)) : [...prev, clean];
+        persistSnapshotToLocalCatalog({ faqs: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'إدارة الأسئلة الشائعة', `حفظ سؤال: ${faq.question}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('saveFaq error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const deleteFaq = (faqId: string) => {
+  const deleteFaq = async (faqId: string): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
-    if (!actor) return;
-    void deleteDoc(doc(db, 'faqs', faqId))
-      .then(() => writeAuditLog(actor, 'حذف سؤال شائع', 'تم حذف سؤال من مركز المساعدة'))
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `faqs/${faqId}`));
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    try {
+      await deleteDoc(doc(db, 'faqs', faqId));
+      setFaqs((prev) => {
+        const next = prev.filter((f) => f.id !== faqId);
+        persistSnapshotToLocalCatalog({ faqs: next });
+        return next;
+      });
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(actor, 'حذف سؤال شائع', 'تم حذف سؤال من مركز المساعدة');
+      return { ok: true };
+    } catch (err) {
+      console.error('deleteFaq error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const moderateReview = (reviewId: string, decision: 'approved' | 'rejected') => {
+  const moderateReview = async (
+    reviewId: string,
+    decision: 'approved' | 'rejected'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = reviews.find((r) => r.id === reviewId);
-    if (!actor || !target) return;
-    void (async () => {
-      try {
-        const revRef = doc(db, 'reviews', reviewId);
-        const existingSnap = await getDoc(revRef);
-        const serverCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        await setDoc(revRef, stripUndefined({ ...target, status: decision, serverCreatedAt }));
-        await writeAuditLog(
-          actor,
-          'مراجعة تقييم عميل',
-          `تم ${decision === 'approved' ? 'اعتماد ونشر' : 'رفض'} تقييم العميل`
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `reviews/${reviewId}`);
-      }
-    })();
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على التقييم' };
+    try {
+      const revRef = doc(db, 'reviews', reviewId);
+      const existingSnap = await getDoc(revRef);
+      const serverCreatedAt = existingSnap.exists()
+        ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(revRef, stripUndefined({ ...target, status: decision, serverCreatedAt }));
+      await touchCatalogUpdatedAt();
+      await writeAuditLog(
+        actor,
+        'مراجعة تقييم عميل',
+        `تم ${decision === 'approved' ? 'اعتماد ونشر' : 'رفض'} تقييم العميل`
+      );
+      return { ok: true };
+    } catch (err) {
+      console.error('moderateReview error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const updateComplaintStatus = (
+  const updateComplaintStatus = async (
     complaintId: string,
     status: ComplaintSuggestion['status'],
     adminReply?: string
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = complaints.find((c) => c.id === complaintId);
-    if (!actor || !target) return;
-    void (async () => {
-      try {
-        const compRef = doc(db, 'complaints', complaintId);
-        const existingSnap = await getDoc(compRef);
-        const serverCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        await setDoc(
-          compRef,
-          stripUndefined({
-            ...target,
-            status,
-            adminReply: adminReply ?? target.adminReply,
-            serverCreatedAt,
-          })
-        );
-        await writeAuditLog(actor, 'متابعة الشكاوى والمقترحات', `تحديث الحالة إلى: ${status}`);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, `complaints/${complaintId}`);
-      }
-    })();
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على الشكوى' };
+    try {
+      const compRef = doc(db, 'complaints', complaintId);
+      const existingSnap = await getDoc(compRef);
+      const serverCreatedAt = existingSnap.exists()
+        ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      await setDoc(
+        compRef,
+        stripUndefined({
+          ...target,
+          status,
+          adminReply: adminReply ?? target.adminReply,
+          serverCreatedAt,
+        })
+      );
+      await writeAuditLog(actor, 'متابعة الشكاوى والمقترحات', `تحديث الحالة إلى: ${status}`);
+      return { ok: true };
+    } catch (err) {
+      console.error('updateComplaintStatus error:', err);
+      return { ok: false, error: classifyFirebaseError(err).messageAr };
+    }
   };
 
-  const updateReturnRequestDetails = (
+  const updateReturnRequestDetails = async (
     requestId: string,
     updates: {
       status?: ReturnRequestStatus;
@@ -2382,10 +5240,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       adminNote?: string;
       returnedItems?: ReturnedProductEntry[];
     }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = returnRequests.find((r) => r.id === requestId);
-    if (!actor || !target) return;
+    if (!actor || !target) return { ok: false, error: 'لم يتم العثور على طلب الاسترجاع' };
     const summaryProductName = updates.returnedItems
       ? updates.returnedItems.map((it) => `${it.productName} (×${it.quantity})`).join('، ')
       : target.productName;
@@ -2405,36 +5263,36 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
 
     const trackingKey = `${target.returnCode}_${target.customerPhone.replace(/[^0-9]/g, '')}`;
-    void (async () => {
-      try {
-        const retRef = doc(db, 'return_requests', requestId);
-        const existingSnap = await getDoc(retRef);
-        const serverCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(retRef, stripUndefined({ ...nextReq, serverCreatedAt }));
-        batch.set(doc(db, 'return_tracking', trackingKey), buildReturnTrackingPayload(nextReq));
-        await batch.commit();
-        await writeAuditLog(
-          actor,
-          'تحديث ملف مرتجع / استبدال',
-          `تحديث طلب ${target.returnCode} (${nextReq.status}${
-            updates.assignedStaffName ? ` · المسؤول: ${updates.assignedStaffName}` : ''
-          })`
-        );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.UPDATE, `return_requests/${requestId}`);
-      }
-    })();
+    try {
+      const retRef = doc(db, 'return_requests', requestId);
+      const existingSnap = await getDoc(retRef);
+      const serverCreatedAt = existingSnap.exists()
+        ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
+        : serverTimestamp();
+      const batch = writeBatch(db);
+      batch.set(retRef, stripUndefined({ ...nextReq, serverCreatedAt }));
+      batch.set(doc(db, 'return_tracking', trackingKey), buildReturnTrackingPayload(nextReq));
+      await batch.commit();
+      await writeAuditLog(
+        actor,
+        'تحديث ملف مرتجع / استبدال',
+        `تحديث طلب ${target.returnCode} (${nextReq.status}${
+          updates.assignedStaffName ? ` · المسؤول: ${updates.assignedStaffName}` : ''
+        })`
+      );
+      return { ok: true };
+    } catch (error) {
+      console.error('updateReturnRequestDetails error:', error);
+      return { ok: false, error: classifyFirebaseError(error).messageAr };
+    }
   };
 
-  const updateReturnRequestStatus = (
+  const updateReturnRequestStatus = async (
     requestId: string,
     status: ReturnRequestStatus,
     adminNote?: string
-  ) => {
-    updateReturnRequestDetails(requestId, { status, adminNote });
+  ): Promise<{ ok: boolean; error?: string }> => {
+    return updateReturnRequestDetails(requestId, { status, adminNote });
   };
 
   const createStaffReturnRequest = (payload: {
@@ -2501,17 +5359,30 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return entry;
   };
 
-  const restockReturnedItem = (requestId: string, itemIndex: number) => {
+  const restockReturnedItem = async (
+    requestId: string,
+    itemIndex: number
+  ): Promise<{ ok: boolean; message: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, message: 'يرجى تسجيل الدخول أولاً' };
+    if (
+      actor.role !== 'owner' &&
+      !actor.permissions.manageOrders &&
+      !actor.permissions.manageDelivery
+    ) {
+      return { ok: false, message: 'ليس لديك صلاحية إعادة المرتجع للمخزون' };
+    }
+
     const req = returnRequests.find((r) => r.id === requestId);
-    const item = req?.returnedItems[itemIndex];
-    if (!req || !item) return { ok: false, message: 'لم يتم العثور على الصنف المرتجع' };
-    if (item.restocked) return { ok: false, message: 'تمت إعادة هذه الكمية للمخزون مسبقًا' };
+    const localItem = req?.returnedItems[itemIndex];
+    if (!req || !localItem) return { ok: false, message: 'لم يتم العثور على الصنف المرتجع' };
+    if (localItem.restocked) {
+      return { ok: false, message: 'تمت إعادة هذه الكمية للمخزون مسبقًا' };
+    }
 
     const matchedProduct =
-      (item.productId && products.find((p) => p.id === item.productId)) ||
-      products.find((p) => p.name.trim() === item.productName.trim());
+      (localItem.productId && products.find((p) => p.id === localItem.productId)) ||
+      products.find((p) => p.name.trim() === localItem.productName.trim());
 
     if (!matchedProduct) {
       return {
@@ -2520,68 +5391,93 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
-    const nextQty = matchedProduct.stockQty + item.quantity;
-    const nextAvail =
-      nextQty <= 0
-        ? ('غير متوفر' as const)
-        : nextQty <= matchedProduct.lowStockThreshold
-        ? ('كمية محدودة' as const)
-        : ('متوفر' as const);
+    const retRef = doc(db, 'return_requests', requestId);
+    const prodRef = doc(db, 'products', matchedProduct.id);
 
-    const nextProd: Product = stripUndefined({
-      ...matchedProduct,
-      stockQty: nextQty,
-      availability: nextAvail,
-      originalImageUrl: undefined,
-    });
-    const nextReq: ReturnRequest = {
-      ...req,
-      returnedItems: req.returnedItems.map((it, idx) =>
-        idx === itemIndex ? { ...it, productId: matchedProduct.id, restocked: true } : it
-      ),
-      updatedAt: new Date().toISOString(),
-    };
-    const trackingKey = `${req.returnCode}_${req.customerPhone.replace(/[^0-9]/g, '')}`;
+    try {
+      let restockedQty = localItem.quantity;
+      let restockedProdName = matchedProduct.name;
+      let restockedReturnCode = req.returnCode;
 
-    void (async () => {
-      try {
-        const retRef = doc(db, 'return_requests', requestId);
-        const existingSnap = await getDoc(retRef);
-        const serverCreatedAt = existingSnap.exists()
-          ? existingSnap.data().serverCreatedAt ?? serverTimestamp()
-          : serverTimestamp();
-        const batch = writeBatch(db);
-        batch.set(doc(db, 'products', matchedProduct.id), nextProd);
-        batch.set(retRef, stripUndefined({ ...nextReq, serverCreatedAt }));
-        batch.set(doc(db, 'return_tracking', trackingKey), buildReturnTrackingPayload(nextReq));
-        await batch.commit();
-        await writeAuditLog(
-          actor,
-          'إعادة منتج مرتجع للمخزون',
-          `إضافة (${item.quantity}) من ${matchedProduct.name} للمخزون من المرتجع ${req.returnCode}`
+      await runTransaction(db, async (tx) => {
+        const retSnap = await tx.get(retRef);
+        const prodSnap = await tx.get(prodRef);
+
+        if (!retSnap.exists()) throw new Error('RETURN_NOT_FOUND');
+        if (!prodSnap.exists()) throw new Error('PRODUCT_NOT_FOUND');
+
+        const freshReq = retSnap.data() as ReturnRequest & { serverCreatedAt?: unknown };
+        const freshItem = freshReq.returnedItems[itemIndex];
+        if (!freshItem) throw new Error('ITEM_NOT_FOUND');
+        if (freshItem.restocked) throw new Error('ALREADY_RESTOCKED');
+
+        const freshProd = prodSnap.data() as Product;
+        restockedQty = freshItem.quantity;
+        restockedProdName = freshProd.name;
+        restockedReturnCode = freshReq.returnCode;
+
+        const nextQty = freshProd.stockQty + freshItem.quantity;
+        const nextAvail = computeProductAvailability(nextQty, freshProd.lowStockThreshold);
+
+        const nextReq: ReturnRequest = {
+          ...freshReq,
+          returnedItems: freshReq.returnedItems.map((it, idx) =>
+            idx === itemIndex ? { ...it, productId: freshProd.id, restocked: true } : it
+          ),
+          updatedAt: new Date().toISOString(),
+        };
+        const trackingKey = `${freshReq.returnCode}_${freshReq.customerPhone.replace(/[^0-9]/g, '')}`;
+
+        tx.update(prodRef, {
+          stockQty: nextQty,
+          availability: nextAvail,
+        });
+        tx.set(
+          retRef,
+          stripUndefined({
+            ...nextReq,
+            serverCreatedAt: freshReq.serverCreatedAt ?? serverTimestamp(),
+          })
         );
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `return_requests/${requestId}`);
-      }
-    })();
+        tx.set(doc(db, 'return_tracking', trackingKey), buildReturnTrackingPayload(nextReq));
+      });
 
-    return {
-      ok: true,
-      message: `تمت إضافة ${item.quantity} قطعة إلى رصيد «${matchedProduct.name}» بنجاح.`,
-    };
+      await writeAuditLog(
+        actor,
+        'إعادة منتج مرتجع للمخزون',
+        `إضافة (${restockedQty}) من ${restockedProdName} للمخزون من المرتجع ${restockedReturnCode}`
+      );
+      return {
+        ok: true,
+        message: `تمت إضافة ${restockedQty} قطعة إلى رصيد «${restockedProdName}» بنجاح.`,
+      };
+    } catch (error) {
+      if (error instanceof Error) {
+        if (error.message === 'ALREADY_RESTOCKED') {
+          return { ok: false, message: 'تمت إعادة هذه الكمية للمخزون مسبقًا' };
+        }
+        if (error.message === 'PRODUCT_NOT_FOUND') {
+          return { ok: false, message: 'لم يعد المنتج موجودًا في قاعدة البيانات' };
+        }
+        if (error.message === 'RETURN_NOT_FOUND' || error.message === 'ITEM_NOT_FOUND') {
+          return { ok: false, message: 'لم يتم العثور على طلب أو بند المرتجع' };
+        }
+      }
+      handleFirestoreError(error, OperationType.WRITE, `return_requests/${requestId}`);
+    }
   };
 
   // ==================== Notifications State ====================
 
   const persistNotificationState = (nextRead: string[], nextDismissed: string[]) => {
     if (!currentStaff) return;
-    const emailLower = (currentStaff.email || currentStaff.id).toLowerCase();
-    void setDoc(doc(db, 'staff_notification_state', emailLower), {
+    const usernameKey = normalizeStaffUsername(currentStaff.username || currentStaff.id);
+    void setDoc(doc(db, 'staff_notification_state', usernameKey), {
       readNotificationIds: nextRead.slice(-500),
       dismissedNotificationIds: nextDismissed.slice(-500),
       updatedAt: serverTimestamp(),
     }).catch((err) =>
-      handleFirestoreError(err, OperationType.WRITE, `staff_notification_state/${emailLower}`)
+      handleFirestoreError(err, OperationType.WRITE, `staff_notification_state/${usernameKey}`)
     );
   };
 
@@ -2599,61 +5495,96 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     persistNotificationState(readNotificationIds, nextDismissed);
   };
 
-  // ==================== Staff RBAC Management (Owner Only) ====================
+  // ==================== Staff RBAC & Credential Management (Owner Only) ====================
 
   const createStaffAccount = async (payload: {
     name: string;
     username: string;
-    email?: string;
+    password: string;
     role: StaffRole;
-    password?: string;
-    mustChangePassword?: boolean;
     permissions: StaffPermissions;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string; username?: string }> => {
     const actor = currentStaff;
     if (!actor || actor.role !== 'owner') {
       return { ok: false, error: 'إنشاء حسابات الموظفين صلاحية حصرية للمالك فقط' };
     }
-    const rawEmail = (payload.email || payload.username).trim().toLowerCase();
-    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/.test(rawEmail)) {
-      return { ok: false, error: 'يرجى إدخال بريد إلكتروني صحيح (Google Email) للموظف' };
+    const cleanName = payload.name.trim();
+    const cleanUsername = normalizeStaffUsername(payload.username);
+    if (cleanName.length < 2) {
+      return { ok: false, error: 'يرجى إدخال الاسم الكامل للموظف.' };
     }
-    if (staffUsers.some((u) => (u.email || u.id).toLowerCase() === rawEmail)) {
-      return { ok: false, error: 'هذا البريد مسجل بالفعل في طاقم المعرض' };
+    if (!isValidStaffUsername(cleanUsername)) {
+      return {
+        ok: false,
+        error:
+          'اسم المستخدم يجب أن يكون بالإنجليزية (3 إلى 40 حرفًا: حروف صغيرة أو أرقام أو . _ - بدون مسافات أو @).',
+      };
     }
-    const targetRole: StaffRole = payload.role === 'owner' ? 'manager' : payload.role;
-    const newStaff: StaffUser = {
-      id: rawEmail,
-      email: rawEmail,
-      name: payload.name.trim(),
-      username: rawEmail,
-      role: targetRole,
-      mustChangePassword: false,
-      isActive: true,
-      permissions: { ...payload.permissions, manageStaff: false },
-      createdAt: new Date().toISOString(),
-    };
-    const firestorePayload = stripUndefined({
-      id: newStaff.id,
-      email: newStaff.email,
-      name: newStaff.name,
-      username: newStaff.username,
-      role: newStaff.role,
-      isActive: newStaff.isActive,
-      permissions: newStaff.permissions,
-      createdAt: newStaff.createdAt,
-    });
+    if (payload.password.length < 8) {
+      return { ok: false, error: 'كلمة المرور يجب أن تتكون من 8 أحرف على الأقل.' };
+    }
+    if (
+      staffUsers.some((u) => normalizeStaffUsername(u.username || u.id) === cleanUsername)
+    ) {
+      return { ok: false, error: 'اسم المستخدم مسجل بالفعل، يرجى اختيار اسم مستخدم آخر.' };
+    }
+
     try {
-      await setDoc(doc(db, 'staff_users', rawEmail), firestorePayload);
+      const existingDir = await getDoc(doc(db, 'staff_login_directory', cleanUsername));
+      if (existingDir.exists()) {
+        return { ok: false, error: 'اسم المستخدم مسجل بالفعل، يرجى اختيار اسم مستخدم آخر.' };
+      }
+
+      const authEmailAlias = buildStaffAuthAlias(cleanUsername, 1);
+      const newUid = await createStaffAuthCredential(authEmailAlias, payload.password);
+      const targetRole: StaffRole = payload.role;
+      const nowIso = new Date().toISOString();
+
+      const newStaff: StaffUser = {
+        id: cleanUsername,
+        username: cleanUsername,
+        name: cleanName,
+        role: targetRole,
+        isActive: true,
+        permissions:
+          targetRole === 'owner'
+            ? { ...OWNER_PERMS }
+            : { ...payload.permissions, manageStaff: false },
+        authUid: newUid,
+        authEmailAlias,
+        credentialVersion: 1,
+        passwordUpdatedAt: nowIso,
+        createdAt: nowIso,
+      };
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'staff_uid_map', newUid), {
+        username: cleanUsername,
+        updatedAt: nowIso,
+      });
+      batch.set(doc(db, 'staff_login_directory', cleanUsername), {
+        username: cleanUsername,
+        authEmailAlias,
+      });
+      batch.set(doc(db, 'staff_users', cleanUsername), stripUndefined(newStaff));
+      await batch.commit();
+
       await writeAuditLog(
         actor,
-        'إضافة موظف / مدير',
-        `إضافة (${newStaff.name} - ${rawEmail}) بدور (${targetRole})`,
+        targetRole === 'owner' ? 'إضافة مالك شريك (Owner)' : 'إضافة موظف / مدير',
+        `إضافة (${cleanName} - ${cleanUsername}) بدور (${targetRole})`,
         true
       );
-      return { ok: true };
+      return { ok: true, username: cleanUsername };
     } catch (error) {
-      handleFirestoreError(error, OperationType.CREATE, `staff_users/${rawEmail}`);
+      const raw = error instanceof Error ? error.message : String(error);
+      if (raw.includes('auth/')) {
+        return { ok: false, error: mapFirebaseAuthError(error) };
+      }
+      return {
+        ok: false,
+        error: 'تعذر حفظ الحساب الجديد على الخادم. تأكد من صلاحيات المالك ونشر قواعد الأمان.',
+      };
     }
   };
 
@@ -2661,265 +5592,783 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     staffId: string,
     updates: {
       name?: string;
-      username?: string;
       role?: StaffRole;
       isActive?: boolean;
       permissions?: StaffPermissions;
-      password?: string;
-      mustChangePassword?: boolean;
     }
-  ) => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     if (!actor || actor.role !== 'owner') {
-      return { ok: false, error: 'تعديل حسابات الموظفين صلاحية حصرية للمالك فقط' };
+      return { ok: false, error: 'تعديل حسابات الموظفين والملاك صلاحية حصرية للمالك فقط' };
     }
-    const targetUser = staffUsers.find((u) => u.id === staffId);
-    if (!targetUser || targetUser.role === 'owner') {
-      return { ok: false, error: 'لا يمكن تعديل هذا الحساب من هنا' };
+    const targetUser = staffUsers.find((u) => u.id === staffId || u.username === staffId);
+    if (!targetUser) {
+      return { ok: false, error: 'الحساب غير موجود' };
     }
-    const emailKey = (targetUser.email || targetUser.id).toLowerCase();
-    const safeRole: StaffRole =
-      updates.role && updates.role !== 'owner' ? updates.role : targetUser.role;
-    const nextPayload = stripUndefined({
-      id: emailKey,
-      email: emailKey,
+    const usernameKey = normalizeStaffUsername(targetUser.username || targetUser.id);
+    const isTargetPrimaryOwner = Boolean(primaryOwnerUid && targetUser.authUid === primaryOwnerUid);
+    const isSelf = Boolean(actor.authUid && targetUser.authUid === actor.authUid);
+    if (isTargetPrimaryOwner && !isSelf) {
+      return { ok: false, error: 'حساب المالك المؤسس محمي ولا يمكن تعديله من حساب آخر.' };
+    }
+    if (
+      isSelf &&
+      ((updates.role && updates.role !== 'owner') || updates.isActive === false)
+    ) {
+      return { ok: false, error: 'لا يمكنك تخفيض صلاحية حسابك الحالي أو إيقافه.' };
+    }
+    if (!targetUser.authUid || !targetUser.authEmailAlias) {
+      return { ok: false, error: 'يرجى تعيين كلمة مرور جديدة لهذا الحساب أولاً لاستكمال ترحيله.' };
+    }
+
+    const safeRole: StaffRole = updates.role ?? targetUser.role;
+    const nextPermissions =
+      safeRole === 'owner'
+        ? { ...OWNER_PERMS }
+        : updates.permissions
+        ? { ...updates.permissions, manageStaff: false }
+        : { ...targetUser.permissions, manageStaff: false };
+    const nextPayload: StaffUser = stripUndefined({
+      id: usernameKey,
+      username: usernameKey,
       name: updates.name !== undefined && updates.name.trim() ? updates.name.trim() : targetUser.name,
-      username: targetUser.username || emailKey,
       role: safeRole,
       isActive: updates.isActive ?? targetUser.isActive,
-      permissions: updates.permissions
-        ? { ...updates.permissions, manageStaff: false }
-        : targetUser.permissions,
+      permissions: nextPermissions,
+      authUid: targetUser.authUid,
+      authEmailAlias: targetUser.authEmailAlias,
+      credentialVersion: targetUser.credentialVersion ?? 1,
+      passwordUpdatedAt: targetUser.passwordUpdatedAt,
       createdAt: targetUser.createdAt,
       lastLoginAt: targetUser.lastLoginAt,
     });
     try {
-      await setDoc(doc(db, 'staff_users', emailKey), nextPayload);
+      await setDoc(doc(db, 'staff_users', usernameKey), nextPayload);
       await writeAuditLog(
         actor,
-        'تحديث بيانات وصلاحيات موظف',
-        `تحديث حساب (${nextPayload.name}) بواسطة المالك`,
+        'تحديث بيانات وصلاحيات حساب',
+        `تحديث حساب (${nextPayload.name} - ${usernameKey}) بدور (${safeRole}) بواسطة المالك`,
         true
       );
       return { ok: true };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `staff_users/${emailKey}`);
+      console.error('Staff update error:', error);
+      return {
+        ok: false,
+        error: 'تعذر تحديث بيانات الحساب من قواعد الأمان.',
+      };
     }
   };
 
-  const deleteStaffAccount = (staffId: string) => {
+  const resetStaffPassword = async (
+    staffId: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     if (!actor || actor.role !== 'owner') {
-      return { ok: false, error: 'حذف حسابات الموظفين صلاحية حصرية للمالك فقط' };
+      return { ok: false, error: 'إعادة تعيين كلمات المرور صلاحية حصرية للمالك فقط' };
     }
-    const target = staffUsers.find((u) => u.id === staffId);
-    if (!target) return { ok: false, error: 'الحساب غير موجود' };
-    const emailKey = (target.email || target.id).toLowerCase();
-    if (target.role === 'owner' || emailKey === BOOTSTRAPPED_OWNER_EMAIL) {
-      return { ok: false, error: 'لا يمكن حذف حساب المالك الرئيسي' };
+    if (newPassword.length < 8) {
+      return { ok: false, error: 'كلمة المرور الجديدة يجب أن تتكون من 8 أحرف على الأقل.' };
     }
-    void deleteDoc(doc(db, 'staff_users', emailKey))
-      .then(() =>
-        writeAuditLog(
-          actor,
-          'حذف حساب موظف',
-          `حذف المالك حساب (${target.name} - ${emailKey}) نهائيًا`,
-          true
-        )
-      )
-      .catch((err) => handleFirestoreError(err, OperationType.DELETE, `staff_users/${emailKey}`));
-    return { ok: true };
+    const targetUser = staffUsers.find((u) => u.id === staffId || u.username === staffId);
+    if (!targetUser) {
+      return { ok: false, error: 'الحساب غير موجود' };
+    }
+    if (targetUser.authUid === actor.authUid) {
+      return { ok: false, error: 'لتغيير كلمة مرورك استخدم نموذج «تغيير كلمة مرور المالك».' };
+    }
+    if (primaryOwnerUid && targetUser.authUid === primaryOwnerUid) {
+      return { ok: false, error: 'حساب المالك المؤسس محمي ولا يمكن تغيير كلمة مروره من حساب آخر.' };
+    }
+
+    const usernameKey = normalizeStaffUsername(targetUser.username || targetUser.id);
+    const nextVersion = (targetUser.credentialVersion ?? 1) + 1;
+    const nextAlias = buildStaffAuthAlias(usernameKey, nextVersion);
+    const nowIso = new Date().toISOString();
+
+    try {
+      const newUid = await createStaffAuthCredential(nextAlias, newPassword);
+      const nextPayload: StaffUser = stripUndefined({
+        ...targetUser,
+        id: usernameKey,
+        username: usernameKey,
+        authUid: newUid,
+        authEmailAlias: nextAlias,
+        credentialVersion: nextVersion,
+        passwordUpdatedAt: nowIso,
+      });
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'staff_uid_map', newUid), {
+        username: usernameKey,
+        updatedAt: nowIso,
+      });
+      batch.set(doc(db, 'staff_login_directory', usernameKey), {
+        username: usernameKey,
+        authEmailAlias: nextAlias,
+      });
+      batch.set(doc(db, 'staff_users', usernameKey), nextPayload);
+      if (targetUser.authUid && targetUser.authUid !== newUid) {
+        batch.delete(doc(db, 'staff_uid_map', targetUser.authUid));
+      }
+      await batch.commit();
+
+      await writeAuditLog(
+        actor,
+        'إعادة تعيين كلمة مرور موظف',
+        `قام المالك بتعيين كلمة مرور جديدة للحساب (${targetUser.name} - ${usernameKey}) وإبطال الجلسة السابقة`,
+        true
+      );
+      return { ok: true };
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      if (raw.includes('auth/')) {
+        return { ok: false, error: mapFirebaseAuthError(error) };
+      }
+      return {
+        ok: false,
+        error: 'تعذر إعادة تعيين كلمة المرور على الخادم.',
+      };
+    }
   };
 
-  const updateOwnProfile = async (payload: { name: string; username: string }) => {
+  const changeOwnPassword = async (
+    currentPassword: string,
+    newPassword: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentStaff;
+    const fbUser = auth.currentUser;
+    if (!actor || !fbUser || !fbUser.email) {
+      return { ok: false, error: 'غير مسجل الدخول' };
+    }
+    if (actor.role !== 'owner') {
+      return { ok: false, error: 'تغيير كلمة المرور الذاتي متاح للملاك فقط' };
+    }
+    if (!currentPassword) {
+      return { ok: false, error: 'يرجى إدخال كلمة المرور الحالية.' };
+    }
+    if (newPassword.length < 8) {
+      return { ok: false, error: 'كلمة المرور الجديدة يجب أن تتكون من 8 أحرف على الأقل.' };
+    }
+    if (currentPassword === newPassword) {
+      return { ok: false, error: 'كلمة المرور الجديدة يجب أن تختلف عن الحالية.' };
+    }
+
+    const usernameKey = normalizeStaffUsername(actor.username || actor.id);
+    const nowIso = new Date().toISOString();
+    try {
+      const cred = EmailAuthProvider.credential(fbUser.email, currentPassword);
+      await reauthenticateWithCredential(fbUser, cred);
+      await updatePassword(fbUser, newPassword);
+
+      const nextVersion = (actor.credentialVersion ?? 1) + 1;
+      await updateDoc(doc(db, 'staff_users', usernameKey), {
+        credentialVersion: nextVersion,
+        passwordUpdatedAt: nowIso,
+      });
+
+      await writeAuditLog(
+        actor,
+        'تغيير كلمة مرور المالك',
+        `قام المالك بتحديث كلمة المرور الخاصة بحسابه (${usernameKey})`,
+        true
+      );
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: mapFirebaseAuthError(error) };
+    }
+  };
+
+  const removeOwnOwnerAccount = async (
+    currentPassword: string,
+    successorOwnerId?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentStaff;
+    const fbUser = auth.currentUser;
+    if (!actor || !fbUser || !fbUser.email) {
+      return { ok: false, error: 'غير مسجل الدخول' };
+    }
+    if (actor.role !== 'owner') {
+      return { ok: false, error: 'إزالة الحساب الذاتية متاحة لحسابات الملاك فقط.' };
+    }
+    if (!currentPassword) {
+      return { ok: false, error: 'يرجى إدخال كلمة المرور الحالية لتأكيد إزالة حسابك.' };
+    }
+
+    const otherActiveOwners = staffUsers.filter(
+      (u) =>
+        u.role === 'owner' &&
+        u.isActive &&
+        u.authUid &&
+        u.authUid !== fbUser.uid
+    );
+    if (otherActiveOwners.length === 0) {
+      return {
+        ok: false,
+        error:
+          'لا يمكن إزالة آخر حساب مالك نشط في الموقع. أضف أو فعّل حساب «مالك شريك» آخر أولاً حتى لا ينقطع التحكم بالإدارة.',
+      };
+    }
+
+    const usernameKey = normalizeStaffUsername(actor.username || actor.id);
+
+    try {
+      const claimRef = doc(db, 'system_bootstrap', 'owner_claim');
+      const claimSnap = await getDocWithRetry(claimRef);
+      const claimData = claimSnap.exists()
+        ? (claimSnap.data() as { claimed?: boolean; ownerUid?: string; claimedAt?: string })
+        : null;
+      const isPrimaryOwner = Boolean(claimData?.ownerUid && claimData.ownerUid === fbUser.uid);
+
+      let targetSuccessor: StaffUser | undefined;
+      if (isPrimaryOwner) {
+        targetSuccessor = successorOwnerId
+          ? otherActiveOwners.find(
+              (u) => u.id === successorOwnerId || u.username === successorOwnerId
+            )
+          : otherActiveOwners.length === 1
+          ? otherActiveOwners[0]
+          : undefined;
+        if (!targetSuccessor || !targetSuccessor.authUid) {
+          return {
+            ok: false,
+            error:
+              'بصفتك المالك المؤسس، يرجى اختيار المالك الشريك النشط الذي ستنتقل إليه الصلاحية الرئيسية قبل حذف حسابك.',
+          };
+        }
+      }
+
+      const cred = EmailAuthProvider.credential(fbUser.email, currentPassword);
+      await reauthenticateWithCredential(fbUser, cred);
+
+      isSelfDeletingRef.current = true;
+      const nowIso = new Date().toISOString();
+      const batch = writeBatch(db);
+
+      if (isPrimaryOwner && targetSuccessor?.authUid) {
+        batch.update(claimRef, {
+          claimed: true,
+          ownerUid: targetSuccessor.authUid,
+          claimedAt:
+            typeof claimData?.claimedAt === 'string' && claimData.claimedAt.length <= 64
+              ? claimData.claimedAt
+              : nowIso,
+        });
+      }
+
+      batch.delete(doc(db, 'staff_users', usernameKey));
+      batch.delete(doc(db, 'staff_login_directory', usernameKey));
+      batch.delete(doc(db, 'staff_uid_map', fbUser.uid));
+
+      const auditId = `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      batch.set(
+        doc(db, 'audit_log', auditId),
+        stripUndefined({
+          id: auditId,
+          actorName: (actor.name || 'مالك').slice(0, 120),
+          actorUsername: usernameKey.slice(0, 64),
+          actorRole: (actor.role || 'owner').slice(0, 40),
+          action: isPrimaryOwner
+            ? 'نقل الملكية الرئيسية وإزالة حساب المالك ذاتيًا'
+            : 'إزالة حساب مالك شريك ذاتيًا',
+          details: isPrimaryOwner && targetSuccessor
+            ? `قام (${usernameKey}) بنقل الملكية الرئيسية إلى (${targetSuccessor.username}) وحذف حسابه من الإدارة والمصادقة`
+            : `قام المالك (${usernameKey}) بإزالة حسابه من الإدارة والمصادقة`,
+          timestamp: nowIso,
+          serverTimestamp: serverTimestamp(),
+          isSecurityEvent: true,
+        })
+      );
+
+      await batch.commit();
+
+      if (isPrimaryOwner && targetSuccessor?.authUid) {
+        setPrimaryOwnerUid(targetSuccessor.authUid);
+      }
+
+      try {
+        await deleteUser(fbUser);
+      } catch {
+        await signOut(auth).catch(() => {});
+      }
+
+      setAuthError(null);
+      setCurrentStaff(null);
+      return { ok: true };
+    } catch (error) {
+      isSelfDeletingRef.current = false;
+      const raw = error instanceof Error ? error.message : String(error);
+      if (raw.includes('auth/')) {
+        return { ok: false, error: mapFirebaseAuthError(error) };
+      }
+      return {
+        ok: false,
+        error: 'تعذر إتمام إزالة الحساب. تأكد من كلمة المرور الحالية أو صلاحية المالك الشريك البديل.',
+      };
+    } finally {
+      window.setTimeout(() => {
+        isSelfDeletingRef.current = false;
+      }, 800);
+    }
+  };
+
+  const deleteStaffAccount = async (staffId: string): Promise<{ ok: boolean; error?: string }> => {
+    const actor = currentStaff;
+    if (!actor || actor.role !== 'owner') {
+      return { ok: false, error: 'حذف الحسابات صلاحية حصرية للمالك فقط' };
+    }
+    const target = staffUsers.find((u) => u.id === staffId || u.username === staffId);
+    if (!target) return { ok: false, error: 'الحساب غير موجود' };
+    const usernameKey = normalizeStaffUsername(target.username || target.id);
+    if (target.authUid && actor.authUid && target.authUid === actor.authUid) {
+      return { ok: false, error: 'لا يمكنك حذف حسابك المسجل الدخول حاليًا.' };
+    }
+    if (primaryOwnerUid && target.authUid === primaryOwnerUid) {
+      return { ok: false, error: 'لا يمكن حذف حساب المالك المؤسس.' };
+    }
+
+    try {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'staff_users', usernameKey));
+      batch.delete(doc(db, 'staff_login_directory', usernameKey));
+      if (target.authUid) {
+        batch.delete(doc(db, 'staff_uid_map', target.authUid));
+      }
+      await batch.commit();
+
+      await writeAuditLog(
+        actor,
+        'حذف حساب موظف',
+        `حذف المالك حساب (${target.name} - ${usernameKey}) وإلغاء جميع صلاحيات دخوله نهائيًا`,
+        true
+      );
+      return { ok: true };
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, `staff_users/${usernameKey}`);
+    }
+  };
+
+  const updateOwnProfile = async (payload: { name: string }) => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'غير مسجل الدخول' };
-    const emailKey = (actor.email || actor.id).toLowerCase();
+    if (actor.role !== 'owner') {
+      return { ok: false, error: 'تعديل اسم العرض متاح للمالك الرئيسي فقط' };
+    }
+    const usernameKey = normalizeStaffUsername(actor.username || actor.id);
     const cleanName = payload.name.trim() || actor.name;
     try {
-      await updateDoc(doc(db, 'staff_users', emailKey), { name: cleanName });
+      await updateDoc(doc(db, 'staff_users', usernameKey), { name: cleanName });
       setCurrentStaff((prev) => (prev ? { ...prev, name: cleanName } : prev));
       await writeAuditLog(actor, 'تحديث الاسم الشخصي للمالك', `تحديث الاسم إلى (${cleanName})`, true);
       return { ok: true };
     } catch (error) {
-      handleFirestoreError(error, OperationType.UPDATE, `staff_users/${emailKey}`);
+      handleFirestoreError(error, OperationType.UPDATE, `staff_users/${usernameKey}`);
     }
   };
 
   // ==================== Backup Verification, Snapshots & Restore ====================
 
   const exportJsonBackup = () => {
+    const cleanStrip = <T extends Record<string, unknown>>(item: T) => {
+      const { serverCreatedAt: _s, ...rest } = item;
+      return rest;
+    };
     return JSON.stringify(
       {
         categories,
-        products,
+        products: products.map(({ originalImageUrl: _orig, ...rest }) => rest),
         banners,
         zones,
         coupons,
-        orders,
-        reviews,
-        complaints,
-        returnRequests,
+        orders: orders.map((o) => cleanStrip(o as unknown as Record<string, unknown>)),
+        reviews: reviews.map((r) => cleanStrip(r as unknown as Record<string, unknown>)),
+        complaints: complaints.map((c) => cleanStrip(c as unknown as Record<string, unknown>)),
+        returnRequests: returnRequests.map((r) => cleanStrip(r as unknown as Record<string, unknown>)),
         faqs,
         settings,
-        staffUsers,
       },
       null,
       2
     );
   };
 
-  const verifyBackupJson = (jsonString: string): BackupVerificationReport => {
-    const checkedAt = new Date().toISOString();
-    const errors: string[] = [];
-    const warnings: string[] = [];
-    const emptySummary = {
-      products: 0,
-      categories: 0,
-      orders: 0,
-      returns: 0,
-      complaints: 0,
-      coupons: 0,
-      zones: 0,
-      staff: 0,
-      hasSettings: false,
-    };
+  const verifyBackupJson = (jsonString: string): BackupVerificationReport =>
+    verifyBackupPayload(jsonString, products);
 
-    try {
-      const parsed = JSON.parse(jsonString) as Partial<PersistedState>;
-      if (!parsed || typeof parsed !== 'object') {
-        return {
-          valid: false,
-          errors: ['محتوى الملف ليس كائن JSON صالحًا.'],
-          warnings: [],
-          summary: emptySummary,
-          checkedAt,
-        };
-      }
-      if (!Array.isArray(parsed.categories)) {
-        errors.push('بيانات الأقسام (categories) مفقودة أو غير صالحة.');
-      }
-      if (!Array.isArray(parsed.products)) {
-        errors.push('بيانات المنتجات (products) مفقودة أو غير صالحة.');
-      }
-      if (!Array.isArray(parsed.orders)) {
-        warnings.push('سجل الطلبات غير موجود وسيتم الإبقاء على الطلبات الحالية.');
-      }
-      if (!parsed.settings || typeof parsed.settings !== 'object') {
-        warnings.push('إعدادات المتجر غير موجودة في النسخة وسيتم الإبقاء على الإعدادات الحالية.');
-      }
-
-      return {
-        valid: errors.length === 0,
-        errors,
-        warnings,
-        summary: {
-          products: Array.isArray(parsed.products) ? parsed.products.length : 0,
-          categories: Array.isArray(parsed.categories) ? parsed.categories.length : 0,
-          orders: Array.isArray(parsed.orders) ? parsed.orders.length : 0,
-          returns: Array.isArray(parsed.returnRequests) ? parsed.returnRequests.length : 0,
-          complaints: Array.isArray(parsed.complaints) ? parsed.complaints.length : 0,
-          coupons: Array.isArray(parsed.coupons) ? parsed.coupons.length : 0,
-          zones: Array.isArray(parsed.zones) ? parsed.zones.length : 0,
-          staff: Array.isArray(parsed.staffUsers) ? parsed.staffUsers.length : 0,
-          hasSettings: Boolean(parsed.settings),
-        },
-        checkedAt,
-      };
-    } catch {
-      return {
-        valid: false,
-        errors: ['تعذر قراءة ملف JSON — الملف تالف أو صيغته غير صحيحة.'],
-        warnings: [],
-        summary: emptySummary,
-        checkedAt,
-      };
-    }
-  };
-
-  const importJsonBackup = (jsonString: string, scope: BackupRestoreScope = 'all') => {
+  const importJsonBackup = async (
+    jsonString: string,
+    scope: BackupRestoreScope = 'all'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول بصلاحية الإدارة أولاً' };
+    const isOwner = actor.role === 'owner';
+    if (scope === 'all' && !isOwner) {
+      return { ok: false, error: 'الاستعادة الكاملة للنظام متاحة للمالك الرئيسي فقط' };
+    }
+    if (scope === 'products' && !isOwner && !actor.permissions.manageProducts) {
+      return { ok: false, error: 'ليس لديك صلاحية استعادة المنتجات والأقسام' };
+    }
+    if (scope === 'orders' && !isOwner && !actor.permissions.manageOrders) {
+      return { ok: false, error: 'ليس لديك صلاحية استعادة الطلبات والمرتجعات' };
+    }
+    if (
+      scope === 'settings' &&
+      !isOwner &&
+      !actor.permissions.manageHomepage &&
+      !actor.permissions.manageDelivery
+    ) {
+      return { ok: false, error: 'ليس لديك صلاحية استعادة الإعدادات' };
+    }
+
     const check = verifyBackupJson(jsonString);
     if (!check.valid) {
       return { ok: false, error: check.errors[0] || 'صيغة ملف النسخة الاحتياطية غير صالحة' };
     }
+
     try {
+      // Auto-capture pre-restore rollback point locally + in cloud snapshots before mutating data
+      const preRestoreFullJson = exportJsonBackup();
+      try {
+        localStorage.setItem(
+          PRE_RESTORE_LOCAL_KEY,
+          JSON.stringify({
+            capturedAt: new Date().toISOString(),
+            scope,
+            payloadJson: preRestoreFullJson,
+          })
+        );
+      } catch {
+        // Ignore storage quota error
+      }
+      const preRestoreCompact = buildCompactCloudBackupJson();
+      if (
+        (isOwner || actor.permissions.manageDelivery || actor.permissions.manageHomepage) &&
+        getUtf8ByteLength(preRestoreCompact) <= 480000
+      ) {
+        const preSnapId = `snap-prerestore-${Date.now()}`;
+        const preSnap: BackupSnapshot = {
+          id: preSnapId,
+          label: `قبل الاستعادة (نقطة رجوع آمنة) — ${new Date().toLocaleString('ar-EG', {
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+          })}`,
+          kind: 'auto',
+          createdAt: new Date().toISOString(),
+          createdBy: actor.name,
+          stats: {
+            products: products.length,
+            categories: categories.length,
+            orders: orders.length,
+            returns: returnRequests.length,
+            complaints: complaints.length,
+            staff: staffUsers.length,
+          },
+          payloadJson: preRestoreCompact,
+        };
+        await setDoc(doc(db, 'backup_snapshots', preSnapId), stripUndefined(preSnap)).catch(() => {});
+      }
+
       const parsed = JSON.parse(jsonString) as Partial<PersistedState>;
-      void (async () => {
-        try {
-          const batch = writeBatch(db);
-          if (scope === 'all' || scope === 'products') {
-            for (const c of parsed.categories ?? []) {
-              batch.set(doc(db, 'categories', c.id), stripUndefined(c));
-            }
-            for (const p of parsed.products ?? []) {
-              batch.set(
-                doc(db, 'products', p.id),
-                stripUndefined({
-                  ...p,
-                  imageUrl: sanitizeImageForFirestore(p.imageUrl),
-                  originalImageUrl: undefined,
-                })
-              );
-            }
-          }
-          if (scope === 'all' || scope === 'settings') {
-            if (parsed.settings) {
-              batch.set(
-                doc(db, 'settings', 'store'),
-                stripUndefined(mergeSettingsWithDefaults(parsed.settings))
-              );
-            }
-            for (const b of parsed.banners ?? []) {
-              batch.set(
-                doc(db, 'banners', b.id),
-                stripUndefined({ ...b, imageUrl: sanitizeImageForFirestore(b.imageUrl) })
-              );
-            }
-            for (const z of parsed.zones ?? []) {
-              batch.set(doc(db, 'zones', z.id), stripUndefined(z));
-            }
-            for (const f of parsed.faqs ?? []) {
-              batch.set(doc(db, 'faqs', f.id), stripUndefined(f));
-            }
-          }
-          if (scope === 'all' || scope === 'orders') {
-            for (const o of parsed.orders ?? []) {
-              batch.set(
-                doc(db, 'orders', o.id),
-                stripUndefined({ ...o, serverCreatedAt: serverTimestamp() })
-              );
-              const tKey = `${o.orderNumber.toUpperCase()}_${o.customerPhone.replace(/[^0-9]/g, '')}`;
-              batch.set(doc(db, 'order_tracking', tKey), buildTrackingPayload(o));
-            }
-            for (const r of parsed.returnRequests ?? []) {
-              batch.set(
-                doc(db, 'return_requests', r.id),
-                stripUndefined({ ...r, serverCreatedAt: serverTimestamp() })
-              );
-              const rtKey = `${r.returnCode}_${r.customerPhone.replace(/[^0-9]/g, '')}`;
-              batch.set(doc(db, 'return_tracking', rtKey), buildReturnTrackingPayload(r));
-            }
-          }
-          await batch.commit();
-          await writeAuditLog(
-            actor,
-            'استعادة نسخة احتياطية سحابية',
-            `تم تنفيذ استعادة (${scope}) إلى قاعدة البيانات بنجاح.`,
-            true
-          );
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, 'backup-restore');
+      const baseOps: Array<(batch: WriteBatch) => void> = [];
+      const trackingOps: Array<(batch: WriteBatch) => void> = [];
+      const cleanupOps: Array<(batch: WriteBatch) => void> = [];
+      const existingProductsMap = new Map(products.map((p) => [p.id, p]));
+      const existingBannersMap = new Map(banners.map((b) => [b.id, b]));
+      const stripServerTs = <T extends Record<string, unknown>>(obj: T) => {
+        const { serverCreatedAt: _s, ...rest } = obj;
+        return rest;
+      };
+      const resolvedShowPrices = parsed.settings
+        ? Boolean(mergeSettingsWithDefaults(parsed.settings).theme.showPricesOnStore)
+        : Boolean(settingsRef.current.theme.showPricesOnStore);
+
+      if (scope === 'all' || scope === 'products') {
+        const nextCatIds = new Set<string>();
+        for (const c of parsed.categories ?? []) {
+          nextCatIds.add(c.id);
+          baseOps.push((batch) => batch.set(doc(db, 'categories', c.id), stripUndefined(c)));
         }
-      })();
+        const nextProdIds = new Set<string>();
+        const restoredNowIso = new Date().toISOString();
+        for (const p of parsed.products ?? []) {
+          nextProdIds.add(p.id);
+          const prevProd = existingProductsMap.get(p.id);
+          const resolvedImage = sanitizeImageForFirestore(p.imageUrl ?? prevProd?.imageUrl);
+          const realPrice = Math.max(0, Number(p.internalPrice) || prevProd?.internalPrice || 0);
+          baseOps.push((batch) =>
+            batch.set(
+              doc(db, 'products', p.id),
+              stripUndefined({
+                ...p,
+                internalPrice: resolvedShowPrices ? realPrice : 0,
+                imageUrl: resolvedImage,
+                originalImageUrl: undefined,
+              })
+            )
+          );
+          baseOps.push((batch) =>
+            batch.set(doc(db, 'product_pricing', p.id), {
+              id: p.id,
+              internalPrice: realPrice,
+              updatedAt: restoredNowIso,
+            })
+          );
+        }
+        if (scope === 'all') {
+          if (Array.isArray(parsed.categories)) {
+            for (const c of categories) {
+              if (!nextCatIds.has(c.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'categories', c.id)));
+              }
+            }
+          }
+          if (Array.isArray(parsed.products)) {
+            for (const p of products) {
+              if (!nextProdIds.has(p.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'products', p.id)));
+                cleanupOps.push((batch) => batch.delete(doc(db, 'product_pricing', p.id)));
+              }
+            }
+          }
+        }
+      }
+
+      if (scope === 'all' || scope === 'settings') {
+        if (parsed.settings) {
+          const restoredSettings = stripUndefined(
+            mergeSettingsWithDefaults({
+              ...parsed.settings,
+              catalogUpdatedAt: new Date().toISOString(),
+            })
+          );
+          baseOps.push((batch) => batch.set(doc(db, 'settings', 'store'), restoredSettings));
+        }
+        const nextBannerIds = new Set<string>();
+        for (const b of parsed.banners ?? []) {
+          nextBannerIds.add(b.id);
+          const prevBanner = existingBannersMap.get(b.id);
+          const resolvedBannerImg = sanitizeImageForFirestore(b.imageUrl ?? prevBanner?.imageUrl);
+          baseOps.push((batch) =>
+            batch.set(
+              doc(db, 'banners', b.id),
+              stripUndefined({ ...b, imageUrl: resolvedBannerImg })
+            )
+          );
+        }
+        const nextZoneIds = new Set<string>();
+        for (const z of parsed.zones ?? []) {
+          nextZoneIds.add(z.id);
+          baseOps.push((batch) => batch.set(doc(db, 'zones', z.id), stripUndefined(z)));
+        }
+        const nextFaqIds = new Set<string>();
+        for (const f of parsed.faqs ?? []) {
+          nextFaqIds.add(f.id);
+          baseOps.push((batch) => batch.set(doc(db, 'faqs', f.id), stripUndefined(f)));
+        }
+        if (scope === 'all') {
+          if (Array.isArray(parsed.banners)) {
+            for (const b of banners) {
+              if (!nextBannerIds.has(b.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'banners', b.id)));
+              }
+            }
+          }
+          if (Array.isArray(parsed.zones)) {
+            for (const z of zones) {
+              if (!nextZoneIds.has(z.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'zones', z.id)));
+              }
+            }
+          }
+          if (Array.isArray(parsed.faqs)) {
+            for (const f of faqs) {
+              if (!nextFaqIds.has(f.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'faqs', f.id)));
+              }
+            }
+          }
+        }
+      }
+
+      if (scope === 'all') {
+        if (Array.isArray(parsed.coupons)) {
+          const nextCouponCodes = new Set<string>();
+          for (const coup of parsed.coupons) {
+            const codeKey = coup.code.trim().toUpperCase();
+            if (!codeKey) continue;
+            nextCouponCodes.add(codeKey);
+            baseOps.push((batch) =>
+              batch.set(
+                doc(db, 'coupons', codeKey),
+                stripUndefined({ ...coup, id: codeKey, code: codeKey })
+              )
+            );
+          }
+          for (const c of coupons) {
+            const codeKey = c.code.trim().toUpperCase();
+            if (!nextCouponCodes.has(codeKey)) {
+              cleanupOps.push((batch) => batch.delete(doc(db, 'coupons', codeKey)));
+            }
+          }
+        }
+
+        if (Array.isArray(parsed.reviews)) {
+          const nextReviewIds = new Set<string>();
+          for (const rev of parsed.reviews) {
+            nextReviewIds.add(rev.id);
+            const cleanRev = stripServerTs(rev as unknown as Record<string, unknown>);
+            baseOps.push((batch) =>
+              batch.set(
+                doc(db, 'reviews', rev.id),
+                stripUndefined({ ...cleanRev, serverCreatedAt: serverTimestamp() })
+              )
+            );
+          }
+          for (const rev of reviews) {
+            if (!nextReviewIds.has(rev.id)) {
+              cleanupOps.push((batch) => batch.delete(doc(db, 'reviews', rev.id)));
+            }
+          }
+        }
+      }
+
+      if (scope === 'all' || scope === 'orders') {
+        const nextOrderIds = new Set<string>();
+        const phoneHistMap = new Map<string, string[]>();
+        for (const o of parsed.orders ?? []) {
+          nextOrderIds.add(o.id);
+          const cleanOrder = stripServerTs(o as unknown as Record<string, unknown>);
+          delete cleanOrder.trackingSecretHash;
+          baseOps.push((batch) =>
+            batch.set(
+              doc(db, 'orders', o.id),
+              stripUndefined({ ...cleanOrder, serverCreatedAt: serverTimestamp() })
+            )
+          );
+          const phoneClean = o.customerPhone.replace(/[^0-9]/g, '');
+          const tKey = o.trackingKey || `${o.orderNumber.toUpperCase()}_${phoneClean}`;
+          trackingOps.push((batch) =>
+            batch.set(doc(db, 'order_tracking', tKey), buildTrackingPayload({ ...o, trackingKey: tKey }))
+          );
+          if (phoneClean.length >= 10 && phoneClean.length <= 15) {
+            const prev = phoneHistMap.get(phoneClean) ?? [];
+            if (!prev.includes(o.orderNumber)) {
+              phoneHistMap.set(phoneClean, [...prev, o.orderNumber].slice(0, 50));
+            }
+          }
+        }
+        for (const [phoneClean, orderNumbers] of phoneHistMap.entries()) {
+          trackingOps.push((batch) =>
+            batch.set(doc(db, 'phone_order_histories', phoneClean), {
+              orderNumbers,
+              updatedAt: serverTimestamp(),
+            })
+          );
+        }
+
+        const nextReturnIds = new Set<string>();
+        for (const r of parsed.returnRequests ?? []) {
+          nextReturnIds.add(r.id);
+          const cleanRet = stripServerTs(r as unknown as Record<string, unknown>);
+          baseOps.push((batch) =>
+            batch.set(
+              doc(db, 'return_requests', r.id),
+              stripUndefined({ ...cleanRet, serverCreatedAt: serverTimestamp() })
+            )
+          );
+          const rtKey = `${r.returnCode}_${r.customerPhone.replace(/[^0-9]/g, '')}`;
+          trackingOps.push((batch) =>
+            batch.set(doc(db, 'return_tracking', rtKey), buildReturnTrackingPayload(r))
+          );
+        }
+
+        const nextComplaintIds = new Set<string>();
+        for (const comp of parsed.complaints ?? []) {
+          nextComplaintIds.add(comp.id);
+          const cleanComp = stripServerTs(comp as unknown as Record<string, unknown>);
+          baseOps.push((batch) =>
+            batch.set(
+              doc(db, 'complaints', comp.id),
+              stripUndefined({ ...cleanComp, serverCreatedAt: serverTimestamp() })
+            )
+          );
+        }
+
+        if (scope === 'all') {
+          if (Array.isArray(parsed.orders)) {
+            for (const o of orders) {
+              if (!nextOrderIds.has(o.id)) {
+                const tKey =
+                  o.trackingKey ||
+                  `${o.orderNumber.toUpperCase()}_${o.customerPhone.replace(/[^0-9]/g, '')}`;
+                cleanupOps.push((batch) => batch.delete(doc(db, 'orders', o.id)));
+                cleanupOps.push((batch) => batch.delete(doc(db, 'order_tracking', tKey)));
+              }
+            }
+          }
+          if (Array.isArray(parsed.returnRequests)) {
+            for (const r of returnRequests) {
+              if (!nextReturnIds.has(r.id)) {
+                const rtKey = `${r.returnCode}_${r.customerPhone.replace(/[^0-9]/g, '')}`;
+                cleanupOps.push((batch) => batch.delete(doc(db, 'return_requests', r.id)));
+                cleanupOps.push((batch) => batch.delete(doc(db, 'return_tracking', rtKey)));
+              }
+            }
+          }
+          if (Array.isArray(parsed.complaints)) {
+            for (const c of complaints) {
+              if (!nextComplaintIds.has(c.id)) {
+                cleanupOps.push((batch) => batch.delete(doc(db, 'complaints', c.id)));
+              }
+            }
+          }
+        }
+      }
+
+      // Commit primary collections before tracking & cleanup so exists() checks always succeed
+      await commitBatchedOps(baseOps);
+      await commitBatchedOps(trackingOps);
+      await commitBatchedOps(cleanupOps);
+      await touchCatalogUpdatedAt();
+      const totalOps = baseOps.length + trackingOps.length + cleanupOps.length;
+      await writeAuditLog(
+        actor,
+        'استعادة نسخة احتياطية سحابية',
+        `تم تنفيذ استعادة (${scope}) إلى قاعدة البيانات (${totalOps} عملية) بنجاح.`,
+        true
+      );
       return { ok: true };
-    } catch {
-      return { ok: false, error: 'تعذر معالجة ملف النسخة الاحتياطية' };
+    } catch (err) {
+      console.error('importJsonBackup error:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: `تعذرت استعادة النسخة الاحتياطية (${scope})`,
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, error: classified.messageAr };
     }
   };
 
-  const createBackupSnapshot = (label?: string, kind: 'auto' | 'manual' = 'manual') => {
+  const createBackupSnapshot = async (
+    label?: string,
+    kind: 'auto' | 'manual' = 'manual'
+  ): Promise<{ ok: boolean; snapshot?: BackupSnapshot; error?: string }> => {
+    const actor = currentStaff;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const payloadJson = buildCompactCloudBackupJson();
+    if (payloadJson.length > 495000 || getUtf8ByteLength(payloadJson) > 495000) {
+      return {
+        ok: false,
+        error:
+          'حجم البيانات يتجاوز حد اللقطة السحابية الواحدة (500KB). يرجى استخدام «تصدير JSON» لحفظ نسخة محلية كاملة.',
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const snapId = `snap-${kind}-${Date.now()}`;
     const snap: BackupSnapshot = {
@@ -2931,7 +6380,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         )}`,
       kind,
       createdAt: nowIso,
-      createdBy: currentStaff?.name ?? 'الإدارة',
+      createdBy: actor.name,
       stats: {
         products: products.length,
         categories: categories.length,
@@ -2940,22 +6389,34 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         complaints: complaints.length,
         staff: staffUsers.length,
       },
-      payloadJson: exportJsonBackup(),
+      payloadJson,
     };
-    void setDoc(doc(db, 'backup_snapshots', snapId), stripUndefined(snap)).catch((err) =>
-      handleFirestoreError(err, OperationType.CREATE, `backup_snapshots/${snapId}`)
-    );
-    if (currentStaff) {
-      void writeAuditLog(
-        currentStaff,
+
+    try {
+      await setDoc(doc(db, 'backup_snapshots', snapId), stripUndefined(snap));
+      await writeAuditLog(
+        actor,
         'إنشاء نسخة احتياطية سحابية',
         `تم حفظ لقطة احتياطية (${snap.label})`
       );
+      return { ok: true, snapshot: snap };
+    } catch (err) {
+      console.error('createBackupSnapshot error:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر حفظ اللقطة الاحتياطية على السحابة',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, error: classified.messageAr };
     }
-    return snap;
   };
 
-  const restoreFromSnapshot = (snapshotId: string, scope: BackupRestoreScope = 'all') => {
+  const restoreFromSnapshot = async (
+    snapshotId: string,
+    scope: BackupRestoreScope = 'all'
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = backupSnapshots.find((s) => s.id === snapshotId);
     if (!target) return { ok: false, error: 'لم يتم العثور على النسخة المحفوظة' };
     return importJsonBackup(target.payloadJson, scope);
@@ -3095,6 +6556,60 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     }
 
+    for (const req of missingProductRequests) {
+      if (req.status === 'جديد') {
+        list.push({
+          id: `notif-missing-${req.id}`,
+          category: 'new_missing_request',
+          severity: req.mode === 'order_only' || req.mode === 'both' ? 'high' : 'medium',
+          title: `طلب / اقتراح منتج غير موجود: ${req.productName}`,
+          message:
+            req.mode === 'suggest_only'
+              ? 'اقتراح لإضافة المنتج على الموقع'
+              : `طلب توفير منتج (${req.customerPhone || 'بدون هاتف'})`,
+          createdAt: req.createdAt,
+          targetSection: 'missing-requests',
+          targetEntityId: req.id,
+          requiredPermissions: ['manageProducts', 'manageOrders'],
+        });
+      }
+    }
+
+    for (const fb of siteFeedback) {
+      if (fb.status === 'new') {
+        list.push({
+          id: `notif-feedback-${fb.id}`,
+          category: 'new_site_feedback',
+          severity: fb.rating <= 2 ? 'high' : 'info',
+          title: `تقييم تجربة الموقع (${fb.rating}/5) من ${fb.customerName}`,
+          message: fb.comment,
+          createdAt: fb.createdAt,
+          targetSection: 'missing-requests',
+          targetEntityId: fb.id,
+          requiredPermissions: ['manageReviews', 'manageOrders'],
+        });
+      }
+    }
+
+    for (const sa of stockAlerts) {
+      if (sa.status === 'pending') {
+        const prod = products.find((p) => p.id === sa.productId);
+        if (prod && prod.availability !== 'غير متوفر' && prod.stockQty > 0) {
+          list.push({
+            id: `notif-stock-alert-${sa.id}`,
+            category: 'new_stock_alert',
+            severity: 'high',
+            title: `عميل بانتظار توفر منتج: ${sa.productName}`,
+            message: `المنتج أصبح متاحًا الآن — يرجى إشعار ${sa.customerName} (${sa.customerPhone}).`,
+            createdAt: sa.createdAt,
+            targetSection: 'missing-requests',
+            targetEntityId: sa.id,
+            requiredPermissions: ['manageProducts', 'manageOrders'],
+          });
+        }
+      }
+    }
+
     const dismissedSet = new Set(dismissedNotificationIds);
     return list
       .filter((n) => {
@@ -3110,6 +6625,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     returnRequests,
     products,
     banners,
+    missingProductRequests,
+    siteFeedback,
+    stockAlerts,
     settings.delayedOrderThresholdMinutes,
     dismissedNotificationIds,
   ]);
@@ -3125,9 +6643,102 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     persistNotificationState(merged, dismissedNotificationIds);
   };
 
+  const refreshSavedOrdersStatus = useCallback(async () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    const saved = loadLocalArray<SavedOrderAccess>(MY_ORDERS_STORAGE_KEY).filter(
+      (x) =>
+        typeof x?.orderNumber === 'string' &&
+        typeof x?.phone === 'string'
+    );
+    if (saved.length === 0) return;
+
+    const statusMap = loadOrderStatusMap();
+    const activeSaved = saved.filter((entry) => {
+      const ordNum = entry.orderNumber.trim().toUpperCase();
+      const cachedStatus = statusMap[ordNum];
+      return cachedStatus !== 'تم التسليم' && cachedStatus !== 'ملغي';
+    });
+    if (activeSaved.length === 0) return;
+
+    const detectedAlerts: OrderStatusAlert[] = [];
+
+    await Promise.all(
+      activeSaved.slice(0, 6).map(async (entry) => {
+        const orderNum = entry.orderNumber.trim().toUpperCase();
+        const phoneClean = entry.phone.replace(/[^0-9]/g, '');
+        if (!orderNum || !phoneClean) return;
+        const secretClean = entry.trackingSecret ? normalizeTrackingSecret(entry.trackingSecret) : '';
+        const effectiveSecret = secretClean.length >= 8 ? secretClean : KEYLESS_TRACKING_SEED;
+
+        try {
+          const tKey = await deriveOrderTrackingKey(orderNum, phoneClean, effectiveSecret);
+          let snap = await getDoc(doc(db, 'order_tracking', tKey));
+          if (!snap.exists() && effectiveSecret !== KEYLESS_TRACKING_SEED) {
+            const legacyKey = await deriveKeylessOrderTrackingKey(orderNum, phoneClean);
+            snap = await getDoc(doc(db, 'order_tracking', legacyKey));
+          }
+          if (!snap.exists()) return;
+          const liveStatus = (snap.data() as { status?: OrderStatus }).status;
+          if (!liveStatus) return;
+
+          const prevStatus = statusMap[orderNum];
+          if (prevStatus && prevStatus !== liveStatus) {
+            detectedAlerts.push({
+              id: `alert-${orderNum}-${liveStatus}`,
+              orderNumber: orderNum,
+              phone: phoneClean,
+              oldStatus: prevStatus,
+              newStatus: liveStatus,
+              detectedAt: new Date().toISOString(),
+            });
+          }
+          saveOrderStatusSnapshot(orderNum, liveStatus);
+        } catch {
+          // Silent background check
+        }
+      })
+    );
+
+    if (detectedAlerts.length > 0) {
+      setOrderStatusAlerts((prev) => {
+        const existingIds = new Set(prev.map((a) => a.id));
+        const fresh = detectedAlerts.filter((a) => !existingIds.has(a.id));
+        return fresh.length > 0 ? [...fresh, ...prev].slice(0, 10) : prev;
+      });
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        const first = detectedAlerts[0];
+        try {
+          new Notification(`تحديث حالة طلبك ${first.orderNumber}`, {
+            body: `تغيرت حالة الطلب إلى: ${first.newStatus}`,
+          });
+        } catch {
+          // Ignore Notification errors on restricted browsers
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (currentView !== 'store') return;
+    void refreshSavedOrdersStatus();
+    const timer = window.setInterval(() => {
+      void refreshSavedOrdersStatus();
+    }, 180000);
+    return () => window.clearInterval(timer);
+  }, [currentView, refreshSavedOrdersStatus]);
+
+  const dismissOrderStatusAlert = (alertId: string) => {
+    setOrderStatusAlerts((prev) => prev.filter((a) => a.id !== alertId));
+  };
+
   const resetDemoWorkspace = () => {
     if (!currentStaff || currentStaff.role !== 'owner') return;
-    void ensureCatalogSeeded(currentStaff);
+    try {
+      localStorage.removeItem(CATALOG_SEEDED_KEY);
+    } catch {
+      // Ignore storage removal failure
+    }
+    void ensureCatalogSeeded(currentStaff, true);
   };
 
   return (
@@ -3146,6 +6757,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         settings,
         auditLog,
         staffUsers,
+        missingProductRequests,
+        stockAlerts,
+        siteFeedback,
+        priceStockLogs,
         cart,
         favorites,
         readNotificationIds,
@@ -3155,15 +6770,20 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         currentStaff,
         authReady,
         authError,
+        ownerClaimed,
+        primaryOwnerUid,
         isCloudLoading,
+        isBannersReady,
+        refreshStorefrontCatalog,
         notifications,
         unreadNotificationsCount,
         backupSnapshots,
-        loginWithGoogle,
-        loginStaff,
-        loginDemoRole,
+        orderStatusAlerts,
+        dismissOrderStatusAlert,
+        refreshSavedOrdersStatus,
+        loginWithCredentials,
+        bootstrapOwnerAccount,
         logoutStaff,
-        changeOwnPassword,
         addToCart,
         updateCartQty,
         removeFromCart,
@@ -3178,6 +6798,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         fetchOrdersByPhone,
         trackOrderPrivate,
         getOrdersByPhone,
+        hasSavedOrderSecret,
         customerEditOrder,
         customerCancelOrder,
         customerRespondSubstitute,
@@ -3191,6 +6812,13 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         proposeSubstituteItem,
         saveProduct,
         deleteProduct,
+        submitMissingProductRequest,
+        updateMissingProductStatus,
+        deleteMissingProductRequest,
+        submitStockAlert,
+        updateStockAlertStatus,
+        submitSiteFeedback,
+        markSiteFeedbackReviewed,
         addCategory,
         renameCategory,
         updateCategoryDetails,
@@ -3221,6 +6849,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         dismissNotification,
         createStaffAccount,
         updateStaffAccount,
+        resetStaffPassword,
+        changeOwnPassword,
+        removeOwnOwnerAccount,
         deleteStaffAccount,
         updateOwnProfile,
         exportJsonBackup,

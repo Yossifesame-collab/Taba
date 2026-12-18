@@ -33,6 +33,11 @@
         "requestCount": { "type": "number" },
         "isVisible": { "type": "boolean" },
         "visualKind": { "type": "string", "maxLength": 40 },
+        "unitOrSize": { "type": "string", "maxLength": 80 },
+        "details": { "type": "string", "maxLength": 1200 },
+        "colorOptions": { "type": "array" },
+        "sizeOptions": { "type": "array" },
+        "galleryImages": { "type": "array" },
         "imageUrl": { "type": "string", "maxLength": 600000 },
         "createdAt": { "type": "string", "maxLength": 64 }
       },
@@ -166,7 +171,13 @@
         "history": { "type": "array" },
         "createdAt": { "type": "string", "maxLength": 64 },
         "serverCreatedAt": { "type": "object" },
-        "idempotencyKey": { "type": "string", "maxLength": 128 }
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "stockDeducted": { "type": "boolean" },
+        "requestCounted": { "type": "boolean" },
+        "trackingKey": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actionAuthHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-fA-F0-9]{64}$" },
+        "customerActionCount": { "type": "integer" },
+        "lastCustomerActionId": { "type": "string", "maxLength": 128 }
       },
       "required": [
         "id",
@@ -192,7 +203,7 @@
     },
     "OrderTracking": {
       "title": "OrderTracking",
-      "description": "Keyed private tracking mirror fetched strictly by orderNumber_phone without list queries",
+      "description": "Keyed private tracking mirror keyed strictly by capability SHA-256 trackingKey without list queries",
       "type": "object",
       "properties": {
         "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -218,7 +229,11 @@
         "items": { "type": "array" },
         "history": { "type": "array" },
         "createdAt": { "type": "string", "maxLength": 64 },
-        "updatedAt": { "type": "object" }
+        "updatedAt": { "type": "object" },
+        "trackingKey": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actionAuthHash": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-fA-F0-9]{64}$" },
+        "customerActionCount": { "type": "integer" },
+        "lastCustomerActionId": { "type": "string", "maxLength": 128 }
       },
       "required": [
         "orderId",
@@ -240,22 +255,24 @@
     },
     "OrderCustomerAction": {
       "title": "OrderCustomerAction",
-      "description": "Customer pre-prep edit, cancel, or substitute response synced by staff",
+      "description": "Customer pre-prep edit, cancel, or substitute response authenticated by spent one-time SHA-256 hash-chain proof (zero plaintext secret stored)",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "orderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "orderNumber": { "type": "string", "maxLength": 40 },
-        "customerPhone": { "type": "string", "maxLength": 20 },
+        "orderNumber": { "type": "string", "maxLength": 40, "pattern": "^TABA-[0-9]+$" },
+        "customerPhone": { "type": "string", "minLength": 10, "maxLength": 15, "pattern": "^[0-9]+$" },
+        "trackingKey": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-fA-F0-9]{64}$" },
+        "actionProof": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[a-f0-9]{64}$" },
         "actionType": { "type": "string", "enum": ["edit", "cancel", "substitute_response"] },
         "payload": { "type": "object" },
         "createdAt": { "type": "object" }
       },
-      "required": ["id", "orderId", "orderNumber", "customerPhone", "actionType", "payload", "createdAt"]
+      "required": ["id", "orderId", "orderNumber", "customerPhone", "trackingKey", "actionProof", "actionType", "payload", "createdAt"]
     },
     "PhoneOrderHistory": {
       "title": "PhoneOrderHistory",
-      "description": "Index of order numbers associated with a specific customer phone number",
+      "description": "Staff-only index of order numbers associated with a specific customer phone number",
       "type": "object",
       "properties": {
         "orderNumbers": { "type": "array" },
@@ -429,8 +446,12 @@
         "delayedOrderThresholdMinutes": { "type": "number" },
         "autoBackupEnabled": { "type": "boolean" },
         "autoBackupIntervalHours": { "type": "number" },
+        "dailyOrderHours": { "type": "string", "maxLength": 200 },
+        "holidaysNote": { "type": "string", "maxLength": 200 },
+        "businessHours": { "type": "object" },
         "whatsappNumber": { "type": "string", "maxLength": 30 },
         "brandLogoUrl": { "type": "string", "maxLength": 600000 },
+        "catalogUpdatedAt": { "type": "string", "maxLength": 64 },
         "theme": { "type": "object" },
         "copy": { "type": "object" },
         "socialLinks": { "type": "object" }
@@ -439,20 +460,54 @@
     },
     "StaffUser": {
       "title": "StaffUser",
-      "description": "Authorized staff/owner profile and RBAC permissions keyed by lowercase email",
+      "description": "Authorized staff/owner profile and RBAC permissions keyed by lowercase username (zero passwords stored in Firestore)",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 160 },
-        "email": { "type": "string", "maxLength": 160 },
+        "id": { "type": "string", "maxLength": 64, "pattern": "^[a-z0-9_.\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_.\\-]+$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 120 },
-        "username": { "type": "string", "maxLength": 120 },
         "role": { "type": "string", "enum": ["owner", "manager", "employee"] },
         "isActive": { "type": "boolean" },
         "permissions": { "type": "object" },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "authEmailAlias": { "type": "string", "maxLength": 160 },
+        "credentialVersion": { "type": "number" },
+        "passwordUpdatedAt": { "type": "string", "maxLength": 64 },
         "createdAt": { "type": "string", "maxLength": 64 },
         "lastLoginAt": { "type": "string", "maxLength": 64 }
       },
-      "required": ["id", "email", "name", "username", "role", "isActive", "permissions", "createdAt"]
+      "required": ["id", "username", "name", "role", "isActive", "permissions", "authUid", "authEmailAlias", "credentialVersion", "createdAt"]
+    },
+    "StaffUidMap": {
+      "title": "StaffUidMap",
+      "description": "Maps unforgeable Firebase Auth UID to staff username",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_.\\-]+$" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["username"]
+    },
+    "StaffLoginDirectory": {
+      "title": "StaffLoginDirectory",
+      "description": "Maps login username to internal Firebase Auth alias without PII or passwords",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "minLength": 3, "maxLength": 64, "pattern": "^[a-z0-9_.\\-]+$" },
+        "authEmailAlias": { "type": "string", "maxLength": 160 }
+      },
+      "required": ["username", "authEmailAlias"]
+    },
+    "SystemBootstrapClaim": {
+      "title": "SystemBootstrapClaim",
+      "description": "Primary owner claim transferable atomically only to another active owner account",
+      "type": "object",
+      "properties": {
+        "claimed": { "type": "boolean" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "claimedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["claimed", "ownerUid", "claimedAt"]
     },
     "AuditLogEntry": {
       "title": "AuditLogEntry",
@@ -461,6 +516,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "actorName": { "type": "string", "maxLength": 120 },
+        "actorUsername": { "type": "string", "maxLength": 64 },
         "actorEmail": { "type": "string", "maxLength": 160 },
         "actorRole": { "type": "string", "maxLength": 40 },
         "action": { "type": "string", "maxLength": 160 },
@@ -482,7 +538,7 @@
         "createdAt": { "type": "string", "maxLength": 64 },
         "createdBy": { "type": "string", "maxLength": 120 },
         "stats": { "type": "object" },
-        "payloadJson": { "type": "string", "maxLength": 850000 }
+        "payloadJson": { "type": "string", "maxLength": 500000 }
       },
       "required": ["id", "label", "kind", "createdAt", "createdBy", "stats", "payloadJson"]
     },
@@ -496,6 +552,93 @@
         "updatedAt": { "type": "object" }
       },
       "required": ["readNotificationIds", "dismissedNotificationIds", "updatedAt"]
+    },
+    "MissingProductRequest": {
+      "title": "MissingProductRequest",
+      "description": "Customer missing-product order or site addition suggestion",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "normalizedName": { "type": "string", "maxLength": 160 },
+        "mode": { "type": "string", "enum": ["order_only", "suggest_only", "both"] },
+        "unitOrSize": { "type": "string", "maxLength": 80 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 15 },
+        "notes": { "type": "string", "maxLength": 600 },
+        "imageUrl": { "type": "string", "maxLength": 600000 },
+        "status": { "type": "string", "enum": ["جديد", "قيد المراجعة", "تم التوفير بالمحل", "تمت الإضافة للموقع", "مرفوض"] },
+        "adminReply": { "type": "string", "maxLength": 600 },
+        "linkedProductId": { "type": "string", "maxLength": 128 },
+        "occurrenceCount": { "type": "number" },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "productName", "normalizedName", "mode", "notes", "status", "occurrenceCount", "createdAt"]
+    },
+    "StockAlertSubscription": {
+      "title": "StockAlertSubscription",
+      "description": "Customer phone subscription to be notified when an out-of-stock product returns",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 15 },
+        "status": { "type": "string", "enum": ["pending", "notified"] },
+        "createdAt": { "type": "string", "maxLength": 64 },
+        "notifiedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "productId", "productName", "customerName", "customerPhone", "status", "createdAt"]
+    },
+    "SiteExperienceFeedback": {
+      "title": "SiteExperienceFeedback",
+      "description": "Storefront UX rating and customer suggestions",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 100 },
+        "customerPhone": { "type": "string", "maxLength": 15 },
+        "rating": { "type": "number" },
+        "easeOfUseRating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1000 },
+        "status": { "type": "string", "enum": ["new", "reviewed"] },
+        "adminNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "customerName", "rating", "easeOfUseRating", "comment", "status", "createdAt"]
+    },
+    "PriceStockLogEntry": {
+      "title": "PriceStockLogEntry",
+      "description": "Immutable staff log of internal price, stock quantity, and availability changes",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "productName": { "type": "string", "maxLength": 160 },
+        "oldPrice": { "type": "number" },
+        "newPrice": { "type": "number" },
+        "oldStock": { "type": "number" },
+        "newStock": { "type": "number" },
+        "oldAvailability": { "type": "string", "enum": ["متوفر", "كمية محدودة", "غير متوفر"] },
+        "newAvailability": { "type": "string", "enum": ["متوفر", "كمية محدودة", "غير متوفر"] },
+        "changedBy": { "type": "string", "maxLength": 120 },
+        "changedAt": { "type": "string", "maxLength": 64 },
+        "reason": { "type": "string", "maxLength": 200 }
+      },
+      "required": ["id", "productId", "productName", "oldPrice", "newPrice", "oldStock", "newStock", "oldAvailability", "newAvailability", "changedBy", "changedAt"]
+    },
+    "ProductPriceEntry": {
+      "title": "ProductPriceEntry",
+      "description": "Staff-only authoritative internal product pricing isolated when public prices are hidden",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "internalPrice": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 64 }
+      },
+      "required": ["id", "internalPrice", "updatedAt"]
     }
   },
   "firestore": {
@@ -505,7 +648,11 @@
     },
     "/products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
-      "description": "Publicly readable product catalog managed by authorized staff"
+      "description": "Publicly readable product catalog managed by authorized staff (internalPrice masked to 0 when showPricesOnStore is false)"
+    },
+    "/product_pricing/{productId}": {
+      "schema": { "$ref": "#/entities/ProductPriceEntry" },
+      "description": "Staff-only authoritative wholesale/internal pricing read during admin catalog management and order review"
     },
     "/banners/{bannerId}": {
       "schema": { "$ref": "#/entities/Banner" },
@@ -537,15 +684,15 @@
     },
     "/order_tracking/{trackingId}": {
       "schema": { "$ref": "#/entities/OrderTracking" },
-      "description": "Individual private tracking lookup keyed by orderNumber_phone (no list queries)"
+      "description": "Individual private tracking lookup keyed by secret-derived SHA-256 capability trackingKey (no list queries)"
     },
     "/order_customer_actions/{actionId}": {
       "schema": { "$ref": "#/entities/OrderCustomerAction" },
-      "description": "Customer pre-prep edits, cancellations, and substitute responses synced by staff"
+      "description": "Rate-limited, one-time SHA-256 hash-chain proof authenticated customer edits, cancellations, and substitute responses (zero plaintext secret)"
     },
     "/phone_order_histories/{phone}": {
       "schema": { "$ref": "#/entities/PhoneOrderHistory" },
-      "description": "Order number history per phone number (get only, no list queries)"
+      "description": "Staff-only order number history per phone number (get restricted to permitted staff, zero public reads/writes)"
     },
     "/complaints/{complaintId}": {
       "schema": { "$ref": "#/entities/ComplaintSuggestion" },
@@ -559,9 +706,21 @@
       "schema": { "$ref": "#/entities/ReturnTracking" },
       "description": "Individual return tracking lookup keyed by returnCode_phone (no list queries)"
     },
-    "/staff_users/{staffEmail}": {
+    "/system_bootstrap/owner_claim": {
+      "schema": { "$ref": "#/entities/SystemBootstrapClaim" },
+      "description": "One-time owner setup lock"
+    },
+    "/staff_uid_map/{uid}": {
+      "schema": { "$ref": "#/entities/StaffUidMap" },
+      "description": "Maps Firebase Auth UID to staff username"
+    },
+    "/staff_login_directory/{username}": {
+      "schema": { "$ref": "#/entities/StaffLoginDirectory" },
+      "description": "Username to internal Firebase Auth credential slot lookup (get only)"
+    },
+    "/staff_users/{staffUsername}": {
       "schema": { "$ref": "#/entities/StaffUser" },
-      "description": "Authorized staff profiles and permissions keyed by lowercase Google email"
+      "description": "Authorized staff profiles and permissions keyed by lowercase username"
     },
     "/audit_log/{logId}": {
       "schema": { "$ref": "#/entities/AuditLogEntry" },
@@ -571,9 +730,25 @@
       "schema": { "$ref": "#/entities/BackupSnapshot" },
       "description": "Cloud backup snapshots managed by authorized staff"
     },
-    "/staff_notification_state/{staffEmail}": {
+    "/staff_notification_state/{staffUsername}": {
       "schema": { "$ref": "#/entities/NotificationState" },
       "description": "Per-staff read and dismissed notification tracking"
+    },
+    "/missing_product_requests/{reqId}": {
+      "schema": { "$ref": "#/entities/MissingProductRequest" },
+      "description": "Customer missing product orders and site suggestions (staff-readable)"
+    },
+    "/stock_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/StockAlertSubscription" },
+      "description": "Back-in-stock customer alert requests (staff-readable)"
+    },
+    "/site_feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/SiteExperienceFeedback" },
+      "description": "Storefront experience ratings and feedback (staff-readable)"
+    },
+    "/price_stock_logs/{logId}": {
+      "schema": { "$ref": "#/entities/PriceStockLogEntry" },
+      "description": "Immutable staff price and stock audit trail"
     }
   }
 }

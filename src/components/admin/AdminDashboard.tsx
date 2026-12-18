@@ -14,16 +14,22 @@ import {
   Package,
   RefreshCw,
   RotateCcw,
+  SearchX,
   Shield,
   Star,
   Tag,
+  Volume2,
+  VolumeX,
   Wrench,
 } from 'lucide-react';
+import { BrandLogo } from '../BrandLogo';
 import { useTaba } from '../../context/TabaContext';
+import { MissingProductRequest } from '../../types/taba';
 import { AdminDeliverySettings } from './AdminDeliverySettings';
 import { AdminHomepage } from './AdminHomepage';
 import { AdminLogin } from './AdminLogin';
 import { AdminMaintenanceBackup } from './AdminMaintenanceBackup';
+import { AdminMissingAndFeedback } from './AdminMissingAndFeedback';
 import { AdminNotifications } from './AdminNotifications';
 import { AdminOffersCoupons } from './AdminOffersCoupons';
 import { AdminOrders } from './AdminOrders';
@@ -33,6 +39,34 @@ import { AdminReturns } from './AdminReturns';
 import { AdminReports, AdminReviews } from './AdminReviewsReports';
 import { AdminStaffAudit } from './AdminStaffAudit';
 
+function playAdminNotificationChime() {
+  try {
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const playTone = (freq: number, start: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      gain.gain.setValueAtTime(0.08, start);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + duration);
+    };
+    playTone(660, now, 0.14);
+    playTone(880, now + 0.13, 0.22);
+    window.setTimeout(() => {
+      void ctx.close().catch(() => {});
+    }, 600);
+  } catch {
+    // Ignore autoplay or WebAudio blocks
+  }
+}
+
 export const AdminDashboard: React.FC = () => {
   const {
     currentStaff,
@@ -41,6 +75,9 @@ export const AdminDashboard: React.FC = () => {
     readNotificationIds,
     unreadNotificationsCount,
     returnRequests,
+    missingProductRequests,
+    siteFeedback,
+    stockAlerts,
     markNotificationRead,
     markAllNotificationsRead,
     logoutStaff,
@@ -48,8 +85,30 @@ export const AdminDashboard: React.FC = () => {
     resetDemoWorkspace,
   } = useTaba();
   const [activeSection, setActiveSection] = useState<string>('overview');
+  const [focusedTarget, setFocusedTarget] = useState<{ section: string; entityId?: string } | null>(
+    null
+  );
+  const [prefillMissingRequest, setPrefillMissingRequest] = useState<MissingProductRequest | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const prevUnreadCountRef = useRef<number | null>(null);
   const [notifPopoverOpen, setNotifPopoverOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (prevUnreadCountRef.current === null) {
+      prevUnreadCountRef.current = unreadNotificationsCount;
+      return;
+    }
+    if (soundEnabled && unreadNotificationsCount > prevUnreadCountRef.current) {
+      playAdminNotificationChime();
+    }
+    prevUnreadCountRef.current = unreadNotificationsCount;
+  }, [unreadNotificationsCount, soundEnabled]);
+
+  const navigateToSection = (section: string, entityId?: string) => {
+    setActiveSection(section);
+    setFocusedTarget(entityId ? { section, entityId } : null);
+  };
 
   useEffect(() => {
     if (!notifPopoverOpen) return;
@@ -80,6 +139,15 @@ export const AdminDashboard: React.FC = () => {
     [returnRequests]
   );
 
+  const missingAndFeedbackBadge = useMemo(() => {
+    const missingOpen = missingProductRequests.filter(
+      (r) => r.status === 'جديد' || r.status === 'قيد المراجعة'
+    ).length;
+    const feedbackOpen = siteFeedback.filter((f) => f.status === 'new').length;
+    const stockOpen = stockAlerts.filter((a) => a.status === 'pending').length;
+    return missingOpen + feedbackOpen + stockOpen;
+  }, [missingProductRequests, siteFeedback, stockAlerts]);
+
   const navItems = useMemo(() => {
     if (!currentStaff) return [];
     const p = currentStaff.permissions;
@@ -102,6 +170,13 @@ export const AdminDashboard: React.FC = () => {
         badge: openReturnsCount,
       },
       { id: 'products', label: 'المنتجات والأقسام', icon: Package, allowed: isOwner || p.manageProducts, badge: 0 },
+      {
+        id: 'missing-requests',
+        label: 'منتجات ناقصة وتقييمات',
+        icon: SearchX,
+        allowed: isOwner || p.manageProducts || p.manageOrders || p.manageReviews,
+        badge: missingAndFeedbackBadge,
+      },
       { id: 'offers', label: 'العروض والكوبونات', icon: Tag, allowed: isOwner || p.manageOffers, badge: 0 },
       { id: 'homepage', label: 'الشكل والتحكم الكامل', icon: Home, allowed: isOwner || p.manageHomepage, badge: 0 },
       {
@@ -122,9 +197,9 @@ export const AdminDashboard: React.FC = () => {
       { id: 'reviews', label: 'التقييمات', icon: Star, allowed: isOwner || p.manageReviews, badge: 0 },
       { id: 'reports', label: 'التقارير وExcel', icon: BarChart3, allowed: isOwner || p.viewReports, badge: 0 },
     ].filter((item) => item.allowed);
-  }, [currentStaff, unreadNotificationsCount, openReturnsCount]);
+  }, [currentStaff, unreadNotificationsCount, openReturnsCount, missingAndFeedbackBadge]);
 
-  if (!currentStaff || currentStaff.mustChangePassword) {
+  if (!currentStaff) {
     return <AdminLogin />;
   }
 
@@ -144,9 +219,10 @@ export const AdminDashboard: React.FC = () => {
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30 no-print">
         <div className="px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <img
-              src={settings.brandLogoUrl || '/assets/aistudio/IMG_0035_58f5bab1.jpeg'}
+            <BrandLogo
+              src={settings.brandLogoUrl}
               alt="شعار معرض طابا"
+              priority="high"
               className="h-9 w-auto object-contain shrink-0"
             />
             <div className="border-r border-slate-200 pr-3 min-w-0">
@@ -183,6 +259,21 @@ export const AdminDashboard: React.FC = () => {
                 <span>الطلبات متوقفة مؤقتًا</span>
               </button>
             ) : null}
+
+            {/* Sound Chime Toggle */}
+            <button
+              type="button"
+              onClick={() => setSoundEnabled((s) => !s)}
+              title={soundEnabled ? 'إيقاف صوت الإشعارات' : 'تفعيل صوت الإشعارات'}
+              aria-label={soundEnabled ? 'إيقاف صوت الإشعارات' : 'تفعيل صوت الإشعارات'}
+              className={`inline-flex items-center justify-center w-9 h-9 rounded-lg border text-slate-700 cursor-pointer transition-colors ${
+                soundEnabled
+                  ? 'border-blue-200 bg-blue-50/70 text-[#1D4ED8]'
+                  : 'border-slate-200 bg-white text-slate-400'
+              }`}
+            >
+              {soundEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+            </button>
 
             {/* Notification Bell + Popover */}
             <div className="relative" ref={popoverRef}>
@@ -233,7 +324,7 @@ export const AdminDashboard: React.FC = () => {
                             onClick={() => {
                               markNotificationRead(n.id);
                               setNotifPopoverOpen(false);
-                              setActiveSection(n.targetSection);
+                              navigateToSection(n.targetSection, n.targetEntityId);
                             }}
                             className={`w-full text-right p-3.5 transition-colors cursor-pointer hover:bg-slate-50 ${
                               !isRead ? 'bg-blue-50/40' : ''
@@ -353,14 +444,36 @@ export const AdminDashboard: React.FC = () => {
         {/* Main Panel */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
           {resolvedSection === 'overview' && (
-            <AdminOverview onNavigateSection={setActiveSection} />
+            <AdminOverview onNavigateSection={navigateToSection} />
           )}
           {resolvedSection === 'notifications' && (
-            <AdminNotifications onNavigateSection={setActiveSection} />
+            <AdminNotifications onNavigateSection={navigateToSection} />
           )}
-          {resolvedSection === 'orders' && <AdminOrders />}
-          {resolvedSection === 'returns' && <AdminReturns />}
-          {resolvedSection === 'products' && <AdminProducts />}
+          {resolvedSection === 'orders' && (
+            <AdminOrders
+              focusedOrderId={focusedTarget?.section === 'orders' ? focusedTarget.entityId : null}
+            />
+          )}
+          {resolvedSection === 'returns' && (
+            <AdminReturns
+              focusedReturnId={focusedTarget?.section === 'returns' ? focusedTarget.entityId : null}
+            />
+          )}
+          {resolvedSection === 'products' && (
+            <AdminProducts
+              focusedProductId={focusedTarget?.section === 'products' ? focusedTarget.entityId : null}
+              prefillMissingRequest={prefillMissingRequest}
+              onClearPrefillMissing={() => setPrefillMissingRequest(null)}
+            />
+          )}
+          {resolvedSection === 'missing-requests' && (
+            <AdminMissingAndFeedback
+              onAddProductFromMissing={(req) => {
+                setPrefillMissingRequest(req);
+                setActiveSection('products');
+              }}
+            />
+          )}
           {resolvedSection === 'offers' && <AdminOffersCoupons />}
           {resolvedSection === 'homepage' && <AdminHomepage />}
           {resolvedSection === 'staff' && <AdminStaffAudit />}

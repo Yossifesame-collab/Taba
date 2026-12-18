@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ProductVisualKind } from '../types/taba';
 
 interface ProductVisualProps {
@@ -6,6 +6,7 @@ interface ProductVisualProps {
   imageUrl?: string;
   alt: string;
   className?: string;
+  fit?: 'contain' | 'cover';
 }
 
 export const ProductVisual: React.FC<ProductVisualProps> = ({
@@ -13,14 +14,25 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
   imageUrl,
   alt,
   className = '',
+  fit = 'contain',
 }) => {
-  if (imageUrl) {
+  const [hasError, setHasError] = useState(false);
+
+  useEffect(() => {
+    setHasError(false);
+  }, [imageUrl]);
+
+  if (imageUrl && !hasError) {
+    const objectClass = fit === 'cover' ? 'object-cover' : 'object-contain p-1.5';
     return (
       <img
         src={imageUrl}
         alt={alt}
+        loading="lazy"
+        decoding="async"
         referrerPolicy="no-referrer"
-        className={`w-full h-full object-cover ${className}`}
+        onError={() => setHasError(true)}
+        className={`w-full h-full ${objectClass} ${className}`}
       />
     );
   }

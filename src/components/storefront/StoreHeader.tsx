@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BrandLogo } from '../BrandLogo';
 import {
   Check,
   Copy,
   ExternalLink,
   Eye,
+  Flame,
   Globe,
   Heart,
   HelpCircle,
@@ -12,11 +14,14 @@ import {
   MapPin,
   Menu,
   MessageCircle,
+  MessageSquareHeart,
   MessageSquareWarning,
   Moon,
   PackageSearch,
+  Phone,
   RefreshCw,
   Search,
+  SearchX,
   Shield,
   ShieldCheck,
   ShoppingBag,
@@ -24,8 +29,10 @@ import {
   Sparkles,
   Sun,
   Tag,
+  Video,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
@@ -41,6 +48,10 @@ interface StoreHeaderProps {
   onQuickViewProduct: (product: Product) => void;
   onQuickAddToast?: (productName: string) => void;
   onShowOffersFilter?: () => void;
+  onOpenOffersPage?: () => void;
+  onOpenMissingProduct?: (prefillQuery?: string) => void;
+  onOpenGuideVideo?: () => void;
+  onOpenSiteFeedback?: () => void;
   onShowAllResults?: () => void;
   onOpenCart: () => void;
   onOpenFavorites: () => void;
@@ -58,6 +69,10 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
   onQuickViewProduct,
   onQuickAddToast,
   onShowOffersFilter,
+  onOpenOffersPage,
+  onOpenMissingProduct,
+  onOpenGuideVideo,
+  onOpenSiteFeedback,
   onShowAllResults,
   onOpenCart,
   onOpenFavorites,
@@ -126,7 +141,6 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
 
   const resolvedTheme = resolveSiteTheme(settings.theme);
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
-  const logoSrc = settings.brandLogoUrl || '/assets/aistudio/IMG_0035_58f5bab1.jpeg';
 
   const websiteUrl =
     settings.socialLinks.websiteUrl ||
@@ -145,6 +159,21 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
 
   return (
     <>
+      {/* Store Announcement & Feedback Strip */}
+      <div className="bg-amber-400 text-slate-950 text-center text-xs sm:text-[13px] py-1.5 px-3 font-extrabold flex flex-wrap items-center justify-center gap-2 border-b border-amber-500/40 no-print">
+        <span>مرحبًا بكم في المتجر الرسمي لمعرض طابا – نرحب بآرائكم وملاحظاتكم لتطوير الخدمة</span>
+        {onOpenSiteFeedback && (
+          <button
+            type="button"
+            onClick={onOpenSiteFeedback}
+            className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#0b347e] hover:bg-[#1554b9] text-white text-[11px] font-bold transition-colors cursor-pointer"
+          >
+            <MessageSquareHeart className="w-3 h-3" />
+            <span>أرسل رأيك</span>
+          </button>
+        )}
+      </div>
+
       {settings.theme.showTopNoticeBar && (
         <div
           className={`${resolvedTheme.topStripBg} text-white text-center text-xs sm:text-[13px] py-1 px-3 font-medium no-print`}
@@ -185,53 +214,69 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
               </div>
               <div className="flex items-center gap-2">
                 <span className="text-white/75">تابعنا على:</span>
+                {settings.socialLinks.facebookUrl && (
+                  <a
+                    href={settings.socialLinks.facebookUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hover:underline font-semibold"
+                  >
+                    فيسبوك
+                  </a>
+                )}
+                {settings.socialLinks.facebookUrl && settings.socialLinks.tiktokUrl && (
+                  <span aria-hidden="true">·</span>
+                )}
+                {settings.socialLinks.tiktokUrl && (
+                  <a
+                    href={settings.socialLinks.tiktokUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hover:underline font-semibold"
+                  >
+                    تيك توك
+                  </a>
+                )}
+                {(settings.socialLinks.facebookUrl || settings.socialLinks.tiktokUrl) && (
+                  <span aria-hidden="true">·</span>
+                )}
                 <a
-                  href={settings.socialLinks.facebookUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="hover:underline font-semibold"
-                >
-                  فيسبوك
-                </a>
-                <span aria-hidden="true">·</span>
-                <a
-                  href={settings.socialLinks.tiktokUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="hover:underline font-semibold"
-                >
-                  تيك توك
-                </a>
-                <span aria-hidden="true">·</span>
-                <a
-                  href={buildGeneralWhatsAppUrl(undefined, settings.whatsappNumber)}
+                  href={buildGeneralWhatsAppUrl(
+                    undefined,
+                    settings.whatsappNumber,
+                    settings.businessHours
+                  )}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="hover:underline font-semibold text-emerald-300"
                 >
                   واتساب
                 </a>
-                <span aria-hidden="true">·</span>
-                <a
-                  href={settings.socialLinks.messengerUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="hover:underline font-semibold"
-                >
-                  ماسنجر
-                </a>
+                {settings.socialLinks.messengerUrl && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <a
+                      href={settings.socialLinks.messengerUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="hover:underline font-semibold"
+                    >
+                      ماسنجر
+                    </a>
+                  </>
+                )}
               </div>
             </div>
           )}
 
-          <div className="grid grid-cols-3 items-center gap-2">
+          <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2">
             {/* Right in RTL: Burger (التلات شرط) + desktop quick links */}
-            <div className="flex items-center gap-2 pt-2">
+            <div className="flex items-center gap-1.5 sm:gap-2 pt-2 flex-wrap">
               <button
                 type="button"
                 onClick={() => setDrawerOpen(true)}
                 aria-label="فتح القائمة الكاملة"
-                className="inline-flex items-center justify-center w-10 h-10 rounded-[10px] bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center w-10 h-10 rounded-[10px] bg-white/15 hover:bg-white/25 text-white transition-all active:scale-95 cursor-pointer"
               >
                 <Menu className="w-5 h-5" />
               </button>
@@ -239,20 +284,53 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
               <button
                 type="button"
                 onClick={onOpenTracking}
-                className="hidden md:inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <PackageSearch className="w-4 h-4" />
                 <span>متابعة طلب</span>
               </button>
 
+              {onOpenOffersPage && (
+                <button
+                  type="button"
+                  onClick={onOpenOffersPage}
+                  className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] bg-[#d9273e] hover:bg-[#b81f33] text-xs font-bold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+                >
+                  <Flame className="w-3.5 h-3.5" />
+                  <span>العروض</span>
+                </button>
+              )}
+
+              {onOpenMissingProduct && (
+                <button
+                  type="button"
+                  onClick={() => onOpenMissingProduct('')}
+                  className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <SearchX className="w-3.5 h-3.5" />
+                  <span>مش لاقي منتج؟</span>
+                </button>
+              )}
+
+              {onOpenGuideVideo && (
+                <button
+                  type="button"
+                  onClick={onOpenGuideVideo}
+                  className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  <span>شرح الطلب</span>
+                </button>
+              )}
+
               {settings.theme.showAdminLinkToCustomers && (
                 <button
                   type="button"
                   onClick={() => setCurrentView('admin')}
-                  className="hidden lg:inline-flex items-center gap-1.5 px-3 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-2 rounded-[10px] bg-white/12 hover:bg-white/22 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <ShieldCheck className="w-4 h-4" />
-                  <span>لوحة الإدارة</span>
+                  <span>الإدارة</span>
                 </button>
               )}
             </div>
@@ -269,22 +347,44 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                 }}
                 className={
                   settings.theme.headerStyle === 'compact-bar'
-                    ? 'bg-white rounded-xl px-4 py-1.5 mt-2 shadow-md inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#d9273e]'
-                    : 'bg-white rounded-b-[26px] px-4 sm:px-6 pt-1.5 pb-2 shadow-xl inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#d9273e]'
+                    ? 'bg-white rounded-xl px-4 sm:px-6 py-2 mt-2 shadow-md inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#d9273e]'
+                    : 'bg-white rounded-b-[28px] px-4 sm:px-7 pt-2 pb-2.5 shadow-xl inline-flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#d9273e]'
                 }
                 aria-label="معرض طابا - الرئيسية"
               >
-                <img
-                  src={logoSrc}
+                <BrandLogo
+                  src={settings.brandLogoUrl}
                   alt="طابا"
-                  referrerPolicy="no-referrer"
-                  className="h-11 sm:h-14 w-auto max-w-[165px] object-contain block"
+                  priority="high"
+                  className="h-14 sm:h-[74px] w-auto max-w-[185px] sm:max-w-[260px] object-contain block"
                 />
               </a>
             </div>
 
-            {/* Left in RTL: Favorites & Cart with Red Badges */}
-            <div className="flex items-center justify-end gap-2 pt-2">
+            {/* Left in RTL: Theme Switch, Favorites & Cart with Red Badges */}
+            <div className="flex items-center justify-end gap-1.5 sm:gap-2 pt-2">
+              {settings.theme.showDarkModeToggle && (
+                <button
+                  type="button"
+                  onClick={onToggleDark}
+                  aria-label={isDark ? 'تفعيل الوضع الصباحي الأبيض' : 'تفعيل الوضع المسائي'}
+                  title={isDark ? 'التبديل للوضع الصباحي (أبيض)' : 'التبديل للوضع المسائي'}
+                  className="inline-flex items-center justify-center gap-1.5 h-10 px-2.5 sm:px-3 rounded-[10px] bg-white/15 hover:bg-white/25 text-white transition-colors cursor-pointer"
+                >
+                  {isDark ? (
+                    <>
+                      <Sun className="w-4 h-4 text-amber-300" />
+                      <span className="hidden md:inline text-xs font-semibold">صباحي</span>
+                    </>
+                  ) : (
+                    <>
+                      <Moon className="w-4 h-4 text-sky-200" />
+                      <span className="hidden md:inline text-xs font-semibold">مسائي</span>
+                    </>
+                  )}
+                </button>
+              )}
+
               {settings.theme.showFavoritesButton && (
                 <button
                   type="button"
@@ -391,8 +491,23 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                     </div>
 
                     {matchedProducts.length === 0 ? (
-                      <div className="py-5 text-center text-xs text-slate-500 dark:text-slate-400">
-                        لا توجد منتجات مطابقة لـ «{searchQuery}» — جرّب كلمة بحث أخرى.
+                      <div className="py-5 text-center space-y-3">
+                        <div className="text-xs text-slate-500 dark:text-slate-400">
+                          لا توجد منتجات مطابقة لـ «{searchQuery}» — جرّب كلمة بحث أخرى.
+                        </div>
+                        {onOpenMissingProduct && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchFocused(false);
+                              onOpenMissingProduct(searchQuery.trim());
+                            }}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs font-bold cursor-pointer"
+                          >
+                            <SearchX className="w-4 h-4" />
+                            <span>مش لاقي المنتج؟ اطلبه أو اقترح إضافته الآن</span>
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <div className="divide-y divide-slate-100 dark:divide-[#29365a]">
@@ -482,10 +597,23 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
 
                   {/* Footer action inside dropdown */}
                   {searchQuery.trim() && (
-                    <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-900/50 border-t border-slate-100 dark:border-[#29365a] flex items-center justify-between gap-2">
-                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        الفلترة اللحظية مفعلة أسفل الصفحة
-                      </span>
+                    <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-900/50 border-t border-slate-100 dark:border-[#29365a] flex flex-wrap items-center justify-between gap-2">
+                      {onOpenMissingProduct ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSearchFocused(false);
+                            onOpenMissingProduct(searchQuery.trim());
+                          }}
+                          className="text-[11px] font-bold text-[#d9273e] hover:underline cursor-pointer"
+                        >
+                          مش لاقي اللي بتدور عليه؟ اطلبه من المحل
+                        </button>
+                      ) : (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          الفلترة اللحظية مفعلة أسفل الصفحة
+                        </span>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -505,25 +633,37 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
         </div>
       </header>
 
-      {/* Complete Slide-out Hamburger Drawer (التلات شرط — يحتوي على كل شيء) */}
-      {drawerOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex justify-start no-print"
-          role="dialog"
-          aria-modal="true"
-          aria-label="القائمة الكاملة لمعرض طابا"
-          onClick={() => setDrawerOpen(false)}
-        >
-          <div
-            className="w-[320px] max-w-[88vw] bg-white dark:bg-[#16203a] h-full p-5 overflow-y-auto flex flex-col gap-1 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+      {/* Complete Animated Slide-out Hamburger Drawer (التلات شرط — يحتوي على كل شيء) */}
+      <AnimatePresence>
+        {drawerOpen && (
+          <motion.div
+            key="taba-drawer-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.22 }}
+            className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex justify-start no-print"
+            role="dialog"
+            aria-modal="true"
+            aria-label="القائمة الكاملة لمعرض طابا"
+            onClick={() => setDrawerOpen(false)}
           >
+            <motion.div
+              key="taba-drawer-panel"
+              initial={{ x: '100%' }}
+              animate={{ x: 0 }}
+              exit={{ x: '100%' }}
+              transition={{ type: 'spring', stiffness: 330, damping: 32 }}
+              className="w-[320px] max-w-[88vw] bg-white dark:bg-[#16203a] h-full p-5 overflow-y-auto flex flex-col gap-1 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
             {/* Brand Header inside Drawer */}
             <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-700">
               <div className="flex items-center gap-2.5">
-                <img
-                  src={logoSrc}
+                <BrandLogo
+                  src={settings.brandLogoUrl}
                   alt="معرض طابا"
+                  priority="high"
                   className="h-11 w-auto object-contain"
                 />
                 <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
@@ -577,6 +717,24 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                   {cat.name}
                 </button>
               ))}
+            {onOpenOffersPage && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onOpenOffersPage();
+                }}
+                className="text-right py-2.5 px-2.5 mt-1 rounded-xl bg-red-50 dark:bg-red-950/40 text-sm font-extrabold text-[#d9273e] flex items-center justify-between gap-2 cursor-pointer hover:bg-red-100/70 transition-colors"
+              >
+                <span className="flex items-center gap-2">
+                  <Flame className="w-4 h-4" />
+                  <span>صفحة العروض الحالية</span>
+                </span>
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-[#d9273e] text-white font-bold">
+                  جديد
+                </span>
+              </button>
+            )}
             {onShowOffersFilter && settings.theme.showSpecialOffersTile && (
               <button
                 type="button"
@@ -588,6 +746,50 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
               >
                 <Tag className="w-4 h-4" />
                 <span>{settings.copy.specialOffersTileLabel} (3 أيام)</span>
+              </button>
+            )}
+
+            {/* Quick Customer Tools & Guide */}
+            <div className="pt-4 pb-1 text-xs font-extrabold text-[#1554b9] dark:text-blue-400">
+              أدوات مساعدة للعميل
+            </div>
+            {onOpenMissingProduct && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onOpenMissingProduct('');
+                }}
+                className="text-right py-2 px-2 border-b border-slate-100 dark:border-slate-800 text-sm font-bold text-[#d9273e] flex items-center gap-2 cursor-pointer"
+              >
+                <SearchX className="w-4 h-4 shrink-0" />
+                <span>مش لاقي المنتج؟ اطلبه أو اقترحه</span>
+              </button>
+            )}
+            {onOpenGuideVideo && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onOpenGuideVideo();
+                }}
+                className="text-right py-2 px-2 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+              >
+                <Video className="w-4 h-4 text-[#1554b9] dark:text-blue-400" />
+                <span>فيديو شرح استخدام الموقع</span>
+              </button>
+            )}
+            {onOpenSiteFeedback && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerOpen(false);
+                  onOpenSiteFeedback();
+                }}
+                className="text-right py-2 px-2 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+              >
+                <MessageSquareHeart className="w-4 h-4 text-[#168b53]" />
+                <span>تقييم تجربة الموقع وملاحظاتك</span>
               </button>
             )}
 
@@ -604,7 +806,7 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
               className="text-right py-2 px-2 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
             >
               <Info className="w-4 h-4 text-[#1554b9] dark:text-blue-400" />
-              <span>من نحن (18 سنة من الثقة)</span>
+              <span>من نحن (19 سنة من الثقة)</span>
             </button>
             <button
               type="button"
@@ -682,15 +884,17 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                   {siteLinkCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{siteLinkCopied ? 'تم نسخ الرابط' : 'نسخ رابط الموقع'}</span>
                 </button>
-                <a
-                  href={websiteUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-[11px] font-bold"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  <span>فتح</span>
-                </a>
+                {websiteUrl && (
+                  <a
+                    href={websiteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-1 py-1.5 px-2.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-[11px] font-bold"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>فتح</span>
+                  </a>
+                )}
               </div>
             </div>
 
@@ -700,7 +904,11 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
             </div>
             <div className="grid grid-cols-2 gap-2 py-1">
               <a
-                href={buildGeneralWhatsAppUrl(undefined, settings.whatsappNumber)}
+                href={buildGeneralWhatsAppUrl(
+                  undefined,
+                  settings.whatsappNumber,
+                  settings.businessHours
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="px-3 py-2 rounded-lg bg-[#168b53] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
@@ -709,46 +917,63 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                 <span>واتساب</span>
               </a>
               <a
-                href={settings.socialLinks.facebookUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-2 rounded-lg bg-[#1877f2] text-white text-xs font-bold text-center"
+                href={`tel:${settings.whatsappNumber}`}
+                className="px-3 py-2 rounded-lg bg-[#0b347e] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5"
               >
-                فيسبوك
+                <Phone className="w-3.5 h-3.5" />
+                <span>اتصال مباشر</span>
               </a>
-              <a
-                href={settings.socialLinks.messengerUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-2 rounded-lg bg-[#0084ff] text-white text-xs font-bold text-center"
-              >
-                ماسنجر
-              </a>
-              <a
-                href={settings.socialLinks.instagramUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-2 rounded-lg bg-gradient-to-tr from-[#f09433] via-[#dc2743] to-[#bc1888] text-white text-xs font-bold text-center"
-              >
-                إنستجرام
-              </a>
-              <a
-                href={settings.socialLinks.tiktokUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-2 rounded-lg bg-[#111] text-white text-xs font-bold text-center"
-              >
-                تيك توك
-              </a>
-              <a
-                href={settings.socialLinks.googleMapsUrl || '#'}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-2 rounded-lg bg-[#d9273e] text-white text-xs font-bold inline-flex items-center justify-center gap-1"
-              >
-                <MapPin className="w-3.5 h-3.5" />
-                <span>الموقع بالخريطة</span>
-              </a>
+              {settings.socialLinks.facebookUrl && (
+                <a
+                  href={settings.socialLinks.facebookUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-lg bg-[#1877f2] text-white text-xs font-bold text-center"
+                >
+                  فيسبوك
+                </a>
+              )}
+              {settings.socialLinks.messengerUrl && (
+                <a
+                  href={settings.socialLinks.messengerUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-lg bg-[#0084ff] text-white text-xs font-bold text-center"
+                >
+                  ماسنجر
+                </a>
+              )}
+              {settings.socialLinks.instagramUrl && (
+                <a
+                  href={settings.socialLinks.instagramUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-lg bg-gradient-to-tr from-[#f09433] via-[#dc2743] to-[#bc1888] text-white text-xs font-bold text-center"
+                >
+                  إنستجرام
+                </a>
+              )}
+              {settings.socialLinks.tiktokUrl && (
+                <a
+                  href={settings.socialLinks.tiktokUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-lg bg-[#111] text-white text-xs font-bold text-center"
+                >
+                  تيك توك
+                </a>
+              )}
+              {settings.socialLinks.googleMapsUrl && (
+                <a
+                  href={settings.socialLinks.googleMapsUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="px-3 py-2 rounded-lg bg-[#d9273e] text-white text-xs font-bold inline-flex items-center justify-center gap-1"
+                >
+                  <MapPin className="w-3.5 h-3.5" />
+                  <span>الموقع بالخريطة</span>
+                </a>
+              )}
             </div>
 
             {/* 5. المظهر & الإدارة */}
@@ -757,17 +982,17 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                 <button
                   type="button"
                   onClick={onToggleDark}
-                  className="w-full text-right py-2 px-2 text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+                  className="w-full text-right py-2.5 px-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 text-xs font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2 cursor-pointer"
                 >
                   {isDark ? (
                     <>
                       <Sun className="w-4 h-4 text-amber-500" />
-                      <span>التبديل للوضع النهاري</span>
+                      <span>تفعيل الوضع الصباحي (الخلفية البيضاء)</span>
                     </>
                   ) : (
                     <>
                       <Moon className="w-4 h-4 text-slate-600" />
-                      <span>التبديل للوضع الليلي</span>
+                      <span>العودة للوضع المسائي (الليلي)</span>
                     </>
                   )}
                 </button>
@@ -783,7 +1008,7 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                   className="w-full text-right py-2 px-2 text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
                 >
                   <Sparkles className="w-4 h-4 text-amber-500" />
-                  <span>عرض شاشة الترحيب (18 سنة)</span>
+                  <span>عرض شاشة الترحيب (19 سنة)</span>
                 </button>
               )}
 
@@ -801,9 +1026,10 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                 </button>
               )}
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
   );
 };

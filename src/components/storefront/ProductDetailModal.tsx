@@ -1,15 +1,16 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowUpLeft,
+  BellRing,
   Check,
-  Heart,
+  Maximize2,
   MessageCircle,
   Minus,
   Plus,
-  Share2,
   ShoppingBag,
-  Star,
   X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { buildQuickWhatsAppProductOrderUrl } from '../../utils/whatsapp';
@@ -19,355 +20,503 @@ interface ProductDetailModalProps {
   product: Product | null;
   onClose: () => void;
   onOpenCart: () => void;
+  onOpenFullPage?: (product: Product) => void;
 }
 
 export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   product,
   onClose,
   onOpenCart,
+  onOpenFullPage,
 }) => {
   const {
     categories,
-    favorites,
-    toggleFavorite,
     addToCart,
-    reviews,
-    submitProductReview,
+    submitStockAlert,
     settings,
   } = useTaba();
 
+  const [selectedColorIdx, setSelectedColorIdx] = useState(0);
+  const [selectedSizeIdx, setSelectedSizeIdx] = useState(0);
   const [qty, setQty] = useState(1);
-  const [copied, setCopied] = useState(false);
-  const [reviewerName, setReviewerName] = useState('');
-  const [rating, setRating] = useState(5);
-  const [comment, setComment] = useState('');
-  const [reviewSubmitted, setReviewSubmitted] = useState(false);
+  const [addedToBag, setAddedToBag] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
+
+  const [alertName, setAlertName] = useState('');
+  const [alertPhone, setAlertPhone] = useState('');
+  const [alertSaving, setAlertSaving] = useState(false);
+  const [alertFeedback, setAlertFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
+    setSelectedColorIdx(0);
+    setSelectedSizeIdx(0);
     setQty(1);
-    setCopied(false);
-    setReviewSubmitted(false);
+    setAddedToBag(false);
+    setZoomOpen(false);
+    setAlertFeedback(null);
   }, [product?.id]);
 
   useEffect(() => {
     if (!product) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (zoomOpen) setZoomOpen(false);
+        else onClose();
+      }
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [product, onClose]);
+  }, [product, zoomOpen, onClose]);
 
-  if (!product) return null;
+  const categoryName = product
+    ? categories.find((c) => c.id === product.categoryId)?.name ?? 'قسم عام'
+    : 'قسم عام';
+  const isUnavailable = product ? product.availability === 'غير متوفر' : false;
+  const colorOptions = product?.colorOptions ?? [];
+  const sizeOptions = product?.sizeOptions ?? [];
+  const selectedColor = colorOptions[selectedColorIdx];
+  const selectedSize = sizeOptions[selectedSizeIdx];
+  const unitPriceDelta = selectedSize?.priceDelta ?? 0;
+  const effectiveUnitPrice = (product?.internalPrice ?? 0) + unitPriceDelta;
+  const effectiveTotalPrice = effectiveUnitPrice * qty;
 
-  const categoryName =
-    categories.find((c) => c.id === product.categoryId)?.name ?? 'قسم عام';
-  const isFav = favorites.includes(product.id);
-  const isUnavailable = product.availability === 'غير متوفر';
-  const approvedReviews = reviews.filter(
-    (r) => r.productId === product.id && r.status === 'approved'
-  );
-  const avgRating =
-    approvedReviews.length > 0
-      ? (approvedReviews.reduce((s, r) => s + r.rating, 0) / approvedReviews.length).toFixed(1)
-      : null;
+  const activeOffer = product
+    ? product.isOffer &&
+      (!product.offerExpiresAt || new Date(product.offerExpiresAt).getTime() > Date.now())
+    : false;
 
-  const handleOrderProduct = () => {
-    if (isUnavailable || !settings.isAcceptingOrders) return;
-    addToCart(product.id, qty);
-    onClose();
-    onOpenCart();
+  const badgeLabel = product
+    ? activeOffer
+      ? 'عرض خاص'
+      : product.requestCount >= 10 || product.isFeaturedPick
+      ? 'الأكثر مبيعًا'
+      : product.isNew
+      ? 'جديد'
+      : null
+    : null;
+
+  const variantNote = product
+    ? [
+        selectedColor ? `اللون: ${selectedColor.name}` : '',
+        selectedSize
+          ? `المقاس/الحجم: ${selectedSize.label}`
+          : product.unitOrSize
+          ? `الحجم/النوع: ${product.unitOrSize}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
+  const handleAddKeepBrowsing = () => {
+    if (!product || isUnavailable || !settings.isAcceptingOrders) return;
+    addToCart(product.id, qty, {
+      selectedColor: selectedColor?.name,
+      selectedSize: selectedSize?.label,
+      unitPriceDelta,
+    });
+    setAddedToBag(true);
+    window.setTimeout(() => setAddedToBag(false), 2000);
   };
 
-  const handleShare = async () => {
-    const shareUrl = `${window.location.origin}${window.location.pathname}#product-${product.id}`;
+  const handleStockAlertSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!product || alertSaving) return;
+    setAlertSaving(true);
+    setAlertFeedback(null);
     try {
-      await navigator.clipboard.writeText(`${product.name} — معرض طابا\n${shareUrl}`);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Ignore clipboard failure
+      const res = await submitStockAlert({
+        productId: product.id,
+        productName: product.name,
+        customerName: alertName,
+        customerPhone: alertPhone,
+      });
+      if (res.ok) {
+        setAlertFeedback({
+          ok: true,
+          msg: 'تم تسجيل رقمك بنجاح! سنتواصل معك فور توفر المنتج في المعرض.',
+        });
+        setAlertName('');
+        setAlertPhone('');
+      } else {
+        setAlertFeedback({ ok: false, msg: res.error ?? 'تعذر التسجيل حاليًا' });
+      }
+    } finally {
+      setAlertSaving(false);
     }
   };
 
-  const handleReviewSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!reviewerName.trim() || !comment.trim()) return;
-    submitProductReview({
-      productId: product.id,
-      customerName: reviewerName,
-      rating,
-      comment,
-    });
-    setReviewerName('');
-    setComment('');
-    setRating(5);
-    setReviewSubmitted(true);
-  };
-
   return (
-    <div
-      className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4 overflow-y-auto"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`تفاصيل ${product.name}`}
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-4xl bg-white text-slate-900 rounded-2xl border border-slate-200 overflow-hidden my-auto max-h-[92vh] flex flex-col"
-        onClick={(e) => e.stopPropagation()}
-      >
-        {/* Top bar */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
-          <div className="text-xs sm:text-sm text-slate-500">
-            <span>{categoryName}</span>
-            <span className="mx-2">·</span>
-            <span className="font-medium text-slate-900">تفاصيل المنتج</span>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="إغلاق"
-            className="w-9 h-9 rounded-lg border border-slate-200 flex items-center justify-center text-slate-600 hover:text-slate-900 hover:bg-slate-50 cursor-pointer"
+    <AnimatePresence>
+      {product && (
+        <motion.div
+          key="product-detail-backdrop"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.18 }}
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-[2px] flex items-end sm:items-center justify-center sm:p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`معاينة ${product.name}`}
+          onClick={onClose}
+        >
+          <motion.div
+            key={`product-detail-card-${product.id}`}
+            initial={{ opacity: 0, y: 24, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 24, scale: 0.98 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+            className="w-full max-w-lg bg-white dark:bg-[#10131a] text-slate-900 dark:text-[#eaf0fd] rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-[#262c3d] overflow-hidden max-h-[94vh] flex flex-col shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
           >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+            {/* Scrollable Quick Sheet Body */}
+            <div className="overflow-y-auto flex-1">
+              {/* Top Uncropped Image Showcase with Floating Close & Badge */}
+              <div
+                onClick={() => product.imageUrl && setZoomOpen(true)}
+                className={`relative h-[240px] sm:h-[280px] bg-slate-100/80 dark:bg-[#171b24] flex items-center justify-center p-4 ${
+                  product.imageUrl ? 'cursor-zoom-in group' : ''
+                }`}
+              >
+                <ProductVisual
+                  visualKind={product.visualKind}
+                  imageUrl={product.imageUrl}
+                  alt={product.name}
+                  fit="contain"
+                />
 
-        {/* Body */}
-        <div className="overflow-y-auto p-6 space-y-8">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-8 items-start">
-            {/* Large Product Image */}
-            <div className="md:col-span-6 aspect-[4/3] rounded-xl border border-slate-200 bg-slate-50 overflow-hidden">
-              <ProductVisual
-                visualKind={product.visualKind}
-                imageUrl={product.imageUrl}
-                alt={product.name}
-              />
-            </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClose();
+                  }}
+                  aria-label="إغلاق"
+                  className="absolute top-3.5 left-3.5 w-10 h-10 rounded-full bg-white text-slate-900 shadow-md flex items-center justify-center hover:scale-105 transition-transform cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
 
-            {/* Contiguous Purchase Module */}
-            <div className="md:col-span-6 space-y-5">
-              <div>
-                <div className="flex items-center gap-2 text-xs text-slate-500">
-                  <span>{categoryName}</span>
-                  <span>·</span>
+                {badgeLabel && (
                   <span
-                    className={`font-semibold ${
-                      product.availability === 'متوفر'
-                        ? 'text-emerald-700'
-                        : product.availability === 'كمية محدودة'
-                        ? 'text-amber-700'
-                        : 'text-[#DC2626]'
+                    className={`absolute top-3.5 right-3.5 px-3.5 py-1 rounded-full text-xs font-extrabold text-white shadow-sm ${
+                      activeOffer
+                        ? 'bg-[#d9273e]'
+                        : 'bg-gradient-to-l from-[#0b347e] to-[#1554b9]'
                     }`}
                   >
-                    {product.availability}
+                    {badgeLabel}
                   </span>
-                  {avgRating && (
-                    <>
-                      <span>·</span>
-                      <span className="inline-flex items-center gap-1 font-bold text-amber-600 tabular-nums">
-                        <Star className="w-3.5 h-3.5 fill-amber-500 text-amber-500" />
-                        <span>{avgRating}</span>
-                      </span>
-                    </>
-                  )}
-                </div>
-                <h2 className="mt-2 text-2xl font-bold text-slate-900 leading-snug">
-                  {product.name}
-                </h2>
-                <p className="mt-3 text-sm sm:text-base text-slate-600 leading-relaxed">
-                  {product.shortDescription}
-                </p>
-              </div>
+                )}
 
-              {/* Price Display / Policy Notice */}
-              {settings.theme.showPricesOnStore ? (
-                <div className="rounded-xl bg-blue-50/70 border border-blue-200 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <div className="text-xs text-slate-600">سعر الوحدة التقديري</div>
-                    <div className="text-xl font-extrabold text-[#0b347e] tabular-nums">
-                      {product.internalPrice} ج.م
-                    </div>
-                  </div>
-                  <div className="text-left">
-                    <div className="text-xs text-slate-600">إجمالي ({qty}) قطعة</div>
-                    <div className="text-base font-bold text-slate-900 tabular-nums">
-                      {product.internalPrice * qty} ج.م
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs sm:text-sm text-slate-700">
-                  الأسعار لا تُعرض على الموقع؛ أضف المنتج لطلبك أو استخدم زر <strong>الطلب السريع عبر واتساب</strong> لمعرفة السعر الإجمالي فورًا.
-                </div>
-              )}
-
-              {/* Quantity Stepper */}
-              <div className="flex items-center gap-4">
-                <span className="text-sm font-medium text-slate-700">الكمية:</span>
-                <div className="inline-flex items-center rounded-lg border border-slate-200">
-                  <button
-                    type="button"
-                    onClick={() => setQty((q) => Math.max(1, q - 1))}
-                    aria-label="تقليل الكمية"
-                    className="w-10 h-10 flex items-center justify-center text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <Minus className="w-4 h-4" />
-                  </button>
-                  <span className="w-10 text-center text-sm font-bold tabular-nums">{qty}</span>
-                  <button
-                    type="button"
-                    onClick={() => setQty((q) => q + 1)}
-                    aria-label="زيادة الكمية"
-                    className="w-10 h-10 flex items-center justify-center text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    <Plus className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Primary CTAs */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  onClick={handleOrderProduct}
-                  disabled={isUnavailable || !settings.isAcceptingOrders}
-                  className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:bg-slate-200 disabled:text-slate-400 text-white text-sm font-bold transition-colors whitespace-nowrap cursor-pointer disabled:cursor-not-allowed"
-                >
-                  <ShoppingBag className="w-4 h-4" />
-                  <span>{isUnavailable ? 'غير متوفر حاليًا' : 'اطلب المنتج'}</span>
-                </button>
-
-                <a
-                  href={buildQuickWhatsAppProductOrderUrl(
-                    product.name,
-                    qty,
-                    categoryName,
-                    settings.whatsappNumber
-                  )}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#168b53] hover:bg-[#137445] text-white text-sm font-bold transition-colors whitespace-nowrap"
-                >
-                  <MessageCircle className="w-4 h-4" />
-                  <span>الطلب السريع عبر واتساب</span>
-                </a>
-              </div>
-
-              {/* Secondary Actions: Favorite & Share */}
-              <div className="flex items-center gap-3 pt-1">
-                <button
-                  type="button"
-                  onClick={() => toggleFavorite(product.id)}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  <Heart
-                    className={`w-4 h-4 ${isFav ? 'fill-[#DC2626] text-[#DC2626]' : 'text-slate-500'}`}
-                  />
-                  <span>{isFav ? 'في المفضلة' : 'إضافة للمفضلة'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleShare}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-200 text-xs sm:text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-                >
-                  {copied ? <Check className="w-4 h-4 text-emerald-700" /> : <Share2 className="w-4 h-4 text-slate-500" />}
-                  <span>{copied ? 'تم نسخ رابط المنتج' : 'مشاركة المنتج'}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Product Reviews Section (Toggleable in Admin) */}
-          {settings.allowProductReviews && (
-            <div className="pt-6 border-t border-slate-200 grid grid-cols-1 md:grid-cols-12 gap-8">
-              <div className="md:col-span-7 space-y-4">
-                <h3 className="text-lg font-bold text-slate-900">
-                  تقييمات العملاء المعتمدة ({approvedReviews.length})
-                </h3>
-                {approvedReviews.length === 0 ? (
-                  <p className="text-sm text-slate-500">
-                    لا توجد تقييمات منشورة لهذا المنتج بعد. يمكنك إضافة تقييمك بعد التجربة.
-                  </p>
-                ) : (
-                  <div className="space-y-3">
-                    {approvedReviews.map((rev) => (
-                      <div key={rev.id} className="rounded-xl border border-slate-200 p-4">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-sm font-bold text-slate-900">{rev.customerName}</span>
-                          <div className="flex items-center gap-0.5 text-amber-500">
-                            {Array.from({ length: rev.rating }).map((_, i) => (
-                              <Star key={i} className="w-3.5 h-3.5 fill-amber-500" />
-                            ))}
-                          </div>
-                        </div>
-                        <p className="mt-2 text-sm text-slate-600 leading-relaxed">{rev.comment}</p>
-                      </div>
-                    ))}
-                  </div>
+                {product.imageUrl && (
+                  <span className="absolute bottom-3 left-3 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-slate-900/70 text-white text-[11px] font-semibold opacity-85 group-hover:opacity-100">
+                    <Maximize2 className="w-3 h-3" />
+                    <span>تكبير</span>
+                  </span>
                 )}
               </div>
 
-              <form
-                onSubmit={handleReviewSubmit}
-                className="md:col-span-5 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
-              >
-                <h4 className="text-sm font-bold text-slate-900">أضف تقييمك للمنتج</h4>
-                {reviewSubmitted ? (
-                  <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-3 text-xs text-emerald-800">
-                    تم إرسال تقييمك بنجاح، وسيظهر بعد مراجعة واعتماد الإدارة.
+              {/* Product Content Block */}
+              <div className="p-5 sm:p-6 space-y-4">
+                <div>
+                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="font-semibold text-[#1554b9] dark:text-blue-300">
+                      {categoryName}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      className={`font-bold ${
+                        product.availability === 'متوفر'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : product.availability === 'كمية محدودة'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-[#d9273e]'
+                      }`}
+                    >
+                      {product.availability}
+                    </span>
+                    {product.unitOrSize && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span>{product.unitOrSize}</span>
+                      </>
+                    )}
+                  </div>
+
+                  <h2 className="mt-1.5 text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white leading-snug">
+                    {product.name}
+                  </h2>
+
+                  <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {product.shortDescription}
+                  </p>
+                </div>
+
+                {/* Color Swatches */}
+                {colorOptions.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs sm:text-sm">
+                      <span className="text-slate-500 dark:text-slate-400">الألوان: </span>
+                      <span className="font-bold text-slate-900 dark:text-white">
+                        {selectedColor?.name}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {colorOptions.map((col, idx) => {
+                        const active = selectedColorIdx === idx;
+                        return (
+                          <button
+                            key={`${col.name}-${idx}`}
+                            type="button"
+                            onClick={() => setSelectedColorIdx(idx)}
+                            aria-label={`اختيار اللون ${col.name}`}
+                            className={`w-9 h-9 rounded-full border-2 flex items-center justify-center transition-all cursor-pointer ${
+                              active
+                                ? 'border-[#1554b9] ring-2 ring-[#1554b9]/30 scale-105'
+                                : 'border-slate-300 dark:border-slate-600'
+                            }`}
+                            style={{ backgroundColor: col.hex }}
+                          >
+                            {active && (
+                              <Check
+                                className="w-4 h-4"
+                                style={{
+                                  color:
+                                    col.hex.toLowerCase() === '#ffffff' ||
+                                    col.hex.toLowerCase() === '#fff' ||
+                                    col.hex.toLowerCase().startsWith('#f')
+                                      ? '#0f172a'
+                                      : '#ffffff',
+                                }}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Sizes / Volumes */}
+                {sizeOptions.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300">
+                      المقاسات / الأحجام
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {sizeOptions.map((sz, idx) => {
+                        const active = selectedSizeIdx === idx;
+                        const hasDelta = Boolean(sz.priceDelta && sz.priceDelta !== 0);
+                        return (
+                          <button
+                            key={`${sz.label}-${idx}`}
+                            type="button"
+                            onClick={() => setSelectedSizeIdx(idx)}
+                            className={`min-w-[54px] px-3 py-1.5 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
+                              active
+                                ? 'bg-[#1554b9] border-[#1554b9] text-white shadow-xs'
+                                : 'bg-slate-50 dark:bg-[#191f2c] border-slate-200 dark:border-[#2a3245] text-slate-800 dark:text-slate-200 hover:border-[#1554b9]'
+                            }`}
+                          >
+                            <span className="text-xs font-extrabold">{sz.label}</span>
+                            {hasDelta && settings.theme.showPricesOnStore && (
+                              <span
+                                className={`text-[10px] tabular-nums ${
+                                  active ? 'text-blue-100' : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {sz.priceDelta! > 0 ? `+${sz.priceDelta}` : sz.priceDelta}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Unified Total + Quantity Bar & Dual Pill CTAs */}
+                {!isUnavailable ? (
+                  <div className="space-y-3 pt-1">
+                    <div className="rounded-2xl border border-slate-200 dark:border-[#2a3245] bg-slate-50/80 dark:bg-[#161b26] px-4 py-3 flex items-center justify-between gap-3">
+                      <div>
+                        {settings.theme.showPricesOnStore ? (
+                          <div className="text-base sm:text-lg font-extrabold text-[#0b347e] dark:text-blue-300 tabular-nums">
+                            الإجمالي: {effectiveTotalPrice} ج.م
+                          </div>
+                        ) : (
+                          <div>
+                            <div className="text-sm sm:text-base font-extrabold text-[#0b347e] dark:text-blue-300 tabular-nums">
+                              الكمية: {qty} قطعة
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                              يؤكد السعر عند مراجعة الطلب
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="inline-flex items-center rounded-full border border-slate-200 dark:border-[#2a3245] bg-white dark:bg-[#10131a] px-1 py-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setQty((q) => q + 1)}
+                          aria-label="زيادة الكمية"
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1f2638] cursor-pointer"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                        <span className="w-8 text-center text-sm font-extrabold tabular-nums">
+                          {qty}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setQty((q) => Math.max(1, q - 1))}
+                          aria-label="تقليل الكمية"
+                          className="w-8 h-8 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1f2638] cursor-pointer"
+                        >
+                          <Minus className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={handleAddKeepBrowsing}
+                      disabled={!settings.isAcceptingOrders}
+                      className={`w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-full text-sm font-extrabold transition-all active:scale-[0.99] cursor-pointer disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed shadow-md ${
+                        addedToBag
+                          ? 'bg-[#17803d] text-white'
+                          : 'bg-gradient-to-l from-[#0b347e] to-[#1554b9] hover:opacity-95 text-white'
+                      }`}
+                    >
+                      {addedToBag ? <Check className="w-4 h-4" /> : <ShoppingBag className="w-4 h-4" />}
+                      <span>{addedToBag ? 'تمت الإضافة للسلة ✓' : 'أضف للسلة'}</span>
+                    </button>
+
+                    {addedToBag && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenCart();
+                        }}
+                        className="w-full py-2 rounded-full border border-[#1554b9] text-[#1554b9] dark:text-blue-300 text-xs font-extrabold cursor-pointer"
+                      >
+                        عرض السلة وإتمام الطلب
+                      </button>
+                    )}
+
+                    <a
+                      href={buildQuickWhatsAppProductOrderUrl(
+                        product.name,
+                        qty,
+                        categoryName,
+                        settings.whatsappNumber,
+                        settings.businessHours,
+                        variantNote || undefined
+                      )}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 rounded-full bg-[#168b53] hover:bg-[#137445] text-white text-sm font-extrabold transition-colors shadow-sm"
+                    >
+                      <MessageCircle className="w-4 h-4" />
+                      <span>اطلب واتساب</span>
+                    </a>
                   </div>
                 ) : (
-                  <>
-                    <input
-                      type="text"
-                      required
-                      value={reviewerName}
-                      onChange={(e) => setReviewerName(e.target.value)}
-                      placeholder="اسمك"
-                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
-                    />
-                    <div className="flex items-center gap-2 text-xs text-slate-700">
-                      <span>التقييم:</span>
-                      {[1, 2, 3, 4, 5].map((star) => (
-                        <button
-                          key={star}
-                          type="button"
-                          onClick={() => setRating(star)}
-                          className="p-1 cursor-pointer"
-                          aria-label={`${star} نجوم`}
-                        >
-                          <Star
-                            className={`w-4 h-4 ${
-                              star <= rating ? 'fill-amber-500 text-amber-500' : 'text-slate-300'
-                            }`}
-                          />
-                        </button>
-                      ))}
+                  <form
+                    onSubmit={handleStockAlertSubmit}
+                    className="rounded-2xl border border-amber-200 bg-amber-50/90 dark:bg-amber-950/30 dark:border-amber-800/60 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-center gap-2 text-amber-900 dark:text-amber-300 font-bold text-xs sm:text-sm">
+                      <BellRing className="w-4 h-4 shrink-0" />
+                      <span>المنتج غير متوفر — نبّهني فور عودته</span>
                     </div>
-                    <textarea
-                      rows={3}
-                      required
-                      value={comment}
-                      onChange={(e) => setComment(e.target.value)}
-                      placeholder="اكتب رأيك في جودة المنتج..."
-                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
-                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        required
+                        value={alertName}
+                        onChange={(e) => setAlertName(e.target.value)}
+                        placeholder="الاسم"
+                        className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                      />
+                      <input
+                        type="tel"
+                        required
+                        value={alertPhone}
+                        onChange={(e) => setAlertPhone(e.target.value)}
+                        placeholder="رقم الهاتف"
+                        className="rounded-lg border border-amber-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 tabular-nums"
+                      />
+                    </div>
+                    {alertFeedback && (
+                      <div
+                        className={`text-xs font-bold ${
+                          alertFeedback.ok ? 'text-emerald-700' : 'text-[#DC2626]'
+                        }`}
+                      >
+                        {alertFeedback.msg}
+                      </div>
+                    )}
                     <button
                       type="submit"
-                      className="w-full py-2.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                      disabled={alertSaving}
+                      className="w-full py-2 rounded-full bg-amber-700 hover:bg-amber-800 text-white text-xs font-bold cursor-pointer"
                     >
-                      إرسال التقييم للمراجعة
+                      {alertSaving ? 'جاري التسجيل...' : 'تسجيل تنبيه التوفر'}
                     </button>
-                  </>
+                  </form>
                 )}
-              </form>
+              </div>
+            </div>
+
+            {/* Bottom Full Product Page CTA Link (Matches "شاهد صفحة المنتج الكاملة ↗") */}
+            {onOpenFullPage && (
+              <button
+                type="button"
+                onClick={() => {
+                  const target = product;
+                  onClose();
+                  onOpenFullPage(target);
+                }}
+                className="w-full px-5 py-3.5 border-t border-slate-200 dark:border-[#262c3d] bg-slate-50/70 dark:bg-[#141822] hover:bg-slate-100 dark:hover:bg-[#1a202e] text-xs sm:text-sm font-bold text-slate-800 dark:text-white flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <span>شاهد صفحة المنتج الكاملة</span>
+                <ArrowUpLeft className="w-4 h-4 text-[#1554b9] dark:text-blue-300" />
+              </button>
+            )}
+          </motion.div>
+
+          {/* Image Lightbox Zoom */}
+          {zoomOpen && product.imageUrl && (
+            <div
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoomOpen(false);
+              }}
+              className="fixed inset-0 z-[60] bg-slate-950/90 flex items-center justify-center p-4 cursor-zoom-out"
+            >
+              <button
+                type="button"
+                onClick={() => setZoomOpen(false)}
+                aria-label="إغلاق التكبير"
+                className="absolute top-4 left-4 w-10 h-10 rounded-full bg-white text-slate-900 flex items-center justify-center shadow-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+              <img
+                src={product.imageUrl}
+                alt={product.name}
+                className="max-w-full max-h-[90vh] object-contain rounded-xl bg-white p-2"
+                referrerPolicy="no-referrer"
+              />
             </div>
           )}
-        </div>
-      </div>
-    </div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };

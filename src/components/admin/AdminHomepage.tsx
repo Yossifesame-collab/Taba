@@ -18,8 +18,9 @@ import {
 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { INITIAL_BANNERS, INITIAL_SETTINGS } from '../../data/tabaSeed';
-import { Banner, SiteThemePreset } from '../../types/taba';
-import { compressImageToWebP } from '../../utils/imageProcessor';
+import { Banner, BannerDisplayMode, SiteThemePreset } from '../../types/taba';
+import { uploadImageWithFallback } from '../../utils/imageProcessor';
+import { BrandLogo } from '../BrandLogo';
 import { SPLASH_SEEN_KEY } from '../storefront/SplashOverlay';
 
 const COLOR_PRESETS: Array<{
@@ -96,15 +97,15 @@ export const AdminHomepage: React.FC = () => {
   const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const res = await compressImageToWebP(file, 800, 0.9);
-    updateSettings({ brandLogoUrl: res.dataUrl });
+    const res = await uploadImageWithFallback(file, 'branding');
+    updateSettings({ brandLogoUrl: res.url });
   };
 
   const handleBannerImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !editingBanner) return;
-    const res = await compressImageToWebP(file, 1440, 0.84);
-    setEditingBanner({ ...editingBanner, imageUrl: res.dataUrl });
+    const res = await uploadImageWithFallback(file, 'banners');
+    setEditingBanner({ ...editingBanner, imageUrl: res.url });
   };
 
   const handleSaveBanner = (e: React.FormEvent) => {
@@ -296,7 +297,7 @@ export const AdminHomepage: React.FC = () => {
             <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex flex-wrap items-center justify-between gap-4">
               <div className="flex items-center gap-4">
                 <div className="bg-white border border-slate-200 rounded-xl px-3 py-2">
-                  <img
+                  <BrandLogo
                     src={settings.brandLogoUrl || INITIAL_SETTINGS.brandLogoUrl}
                     alt="لوجو معرض طابا"
                     className="h-12 w-auto object-contain"
@@ -401,6 +402,28 @@ export const AdminHomepage: React.FC = () => {
                 </select>
               </div>
             </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                نظام عرض صفحات البانرات الإعلانية في الصفحة الرئيسية
+              </label>
+              <select
+                value={settings.theme.bannerDisplayMode ?? 'carousel-only'}
+                onChange={(e) =>
+                  updateSettings({
+                    theme: {
+                      ...settings.theme,
+                      bannerDisplayMode: e.target.value as BannerDisplayMode,
+                    },
+                  })
+                }
+                className="w-full md:max-w-md rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+              >
+                <option value="carousel-only">صفحة متقلبة واحدة (تقليب بين كل البانرات المفعّلة بالأسهم والسحب)</option>
+                <option value="single-banner">بنر واحد ثابت بدون تقليب (أول بنر مفعّل فقط)</option>
+                <option value="three-blocks">البانر الرئيسي + بنرين جانبيين أسفله (3 بلوكات)</option>
+              </select>
+            </div>
           </div>
 
           {/* 3. Full Element & Section Visibility Matrix */}
@@ -415,7 +438,7 @@ export const AdminHomepage: React.FC = () => {
                 { key: 'showTopNoticeBar' as const, label: 'الشريط العلوي الإعلاني' },
                 { key: 'showHeaderSocials' as const, label: 'شريط السوشيال والموقع أعلى الهيدر' },
                 { key: 'showSearchBar' as const, label: 'شريط البحث في الهيدر' },
-                { key: 'showBanners' as const, label: 'قسم البانرات الإعلانية (3 بانرات)' },
+                { key: 'showBanners' as const, label: 'قسم البانرات الإعلانية' },
                 { key: 'showCategoriesStrip' as const, label: 'شريط كروت الأقسام بالرئيسية' },
                 { key: 'showSpecialOffersTile' as const, label: 'مربع «عروض خاصة» بالأقسام' },
                 { key: 'showNewestSection' as const, label: 'قسم «أحدث المنتجات»' },
@@ -425,7 +448,7 @@ export const AdminHomepage: React.FC = () => {
                 { key: 'showSupportHub' as const, label: 'بطاقات «خدمات العملاء» أسفل الموقع' },
                 { key: 'showFavoritesButton' as const, label: 'زر «المفضلة» في الهيدر' },
                 { key: 'showCartButton' as const, label: 'زر «السلة» في الهيدر' },
-                { key: 'showDarkModeToggle' as const, label: 'خيار الوضع الليلي في التلات شرط' },
+                { key: 'showDarkModeToggle' as const, label: 'خيار التبديل بين الوضع المسائي والصباحي' },
                 { key: 'showAdminLinkToCustomers' as const, label: 'رابط «لوحة الإدارة» في الواجهة للعملاء' },
                 { key: 'showPricesOnStore' as const, label: 'إظهار أسعار المنتجات وحساب التوتال للعملاء' },
               ].map((item) => (
@@ -811,7 +834,7 @@ export const AdminHomepage: React.FC = () => {
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-amber-500" />
                 <h3 className="text-sm font-bold text-slate-900">
-                  2. شاشة الترحيب الأنيميشن عند الدخول (18 سنة)
+                  2. شاشة الترحيب الأنيميشن عند الدخول (19 سنة)
                 </h3>
               </div>
               <button
@@ -858,7 +881,7 @@ export const AdminHomepage: React.FC = () => {
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  الرسالة الترحيبية (الذكرى الـ 18 منذ 2008)
+                  الرسالة الترحيبية (الذكرى الـ 19 منذ 2008)
                 </label>
                 <input
                   type="text"
@@ -900,7 +923,7 @@ export const AdminHomepage: React.FC = () => {
                       socialLinks: { ...settings.socialLinks, websiteUrl: e.target.value },
                     })
                   }
-                  placeholder="https://tabastore.com"
+                  placeholder="https://taba-store.com"
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
                 />
               </div>
@@ -980,9 +1003,84 @@ export const AdminHomepage: React.FC = () => {
       {/* TAB 2: BANNERS MANAGEMENT */}
       {subTab === 'banners' && (
         <div className="space-y-4">
+          {/* Banner Display Mode Controller */}
+          <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  طريقة عرض صفحات البانرات للزوار
+                </h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  اختر بين عرض عدة صفحات بانر يتنقل العميل بينها، أو صفحة بانر واحدة ثابتة، أو النظام الثلاثي الكلاسيكي.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-white border border-blue-200 text-[11px] font-bold text-[#1D4ED8] tabular-nums">
+                المفعّل حاليًا: {sortedBanners.filter((b) => b.isActive).length} بانر
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {(
+                [
+                  {
+                    id: 'carousel-only' as const,
+                    title: 'صفحات متقلبة (عدة صفحات)',
+                    desc: 'يظهر بانر رئيسي واحد كبير يقلّب الزائر فيه بين كل البانرات المفعّلة بالأسهم والنقاط والسحب.',
+                  },
+                  {
+                    id: 'single-banner' as const,
+                    title: 'صفحة بانر واحدة فقط',
+                    desc: 'يعرض أول بانر مفعّل فقط بشكل ثابت ومرتب دون تقليب أو بانرات إضافية.',
+                  },
+                  {
+                    id: 'three-blocks' as const,
+                    title: 'بانر رئيسي + بانرين أسفله',
+                    desc: 'شريحة علوية متقلبة + آخر بانرين مفعّلين جنبًا إلى جنب أسفلها (3 بلوكات).',
+                  },
+                ] as const
+              ).map((opt) => {
+                const currentMode = settings.theme.bannerDisplayMode ?? 'carousel-only';
+                const selected = currentMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() =>
+                      updateSettings({
+                        theme: {
+                          ...settings.theme,
+                          bannerDisplayMode: opt.id,
+                        },
+                      })
+                    }
+                    className={`rounded-xl border p-3 text-right transition-all cursor-pointer ${
+                      selected
+                        ? 'border-[#1D4ED8] bg-white ring-2 ring-[#1D4ED8]/30 shadow-xs'
+                        : 'border-slate-200 bg-white/70 hover:bg-white'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs sm:text-sm font-extrabold text-slate-900">
+                        {opt.title}
+                      </span>
+                      <span
+                        className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                          selected ? 'border-[#1D4ED8] bg-[#1D4ED8]' : 'border-slate-300'
+                        }`}
+                      >
+                        {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-1 leading-relaxed">{opt.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-xs text-slate-600">
-              يظهر البانر الأول كشريحة علوية متغيرة، وآخر بانرين فعالين يظهران أسفلها جنبًا إلى جنب (نظام 3 بانرات).
+              يمكنك إضافة أي عدد من البانرات وترتيبها بالأسهم أو إيقاف وتفعيل أي بانر في أي وقت.
             </p>
             <button
               type="button"

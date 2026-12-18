@@ -279,9 +279,9 @@ export const INITIAL_BANNERS: Banner[] = [
   },
   {
     id: 'ban-2',
-    title: '18 سنة من الثقة.. شكرًا لوجودكم معانا',
+    title: '19 سنة من الثقة.. شكرًا لوجودكم معانا',
     subtitle: 'منذ 2008 ومعرض طابا يخدم الأسرة المصرية بتوفير كل احتياجات البيت تحت سقف واحد.',
-    badgeText: '18 عامًا من الثقة (منذ 2008)',
+    badgeText: '19 عامًا من الثقة (منذ 2008)',
     ctaText: 'اكتشف ترشيحات طابا',
     sortOrder: 2,
     slideDurationSec: 5,
@@ -609,27 +609,33 @@ export const INITIAL_SETTINGS: StoreSettings = {
   autoBackupIntervalHours: 6,
   dailyOrderHours: 'الطلبات يوميًا من 10:00 صباحًا حتى 10:00 مساءً',
   holidaysNote: 'إجازة الأسبوعية: الجمعة من 11 صباحًا حتى 2 ظهرًا (بتوقيت المعرض)',
+  businessHours: {
+    enabled: true,
+    openTime: '10:00',
+    closeTime: '22:00',
+    closedWeekDays: [],
+    outsideHoursAlertText:
+      'تنبيه: تم إرسال هذا الطلب خارج ساعات العمل الرسمية للمعرض، وسيتم مراجعته والرد عليك فور بدء مواعيد العمل.',
+  },
   whatsappNumber: '01032771185',
   storeTagline: 'كل احتياجات بيتك في مكان واحد.. جودة تختارها وأسعار تناسب الجميع.',
   storeLocation: 'القناطر الخيرية',
   brandLogoUrl: '/assets/aistudio/IMG_0035_58f5bab1.jpeg',
   aboutUsText:
-    'منذ عام 2008 ومعرض طابا يضع ثقة الأسرة المصرية في المقام الأول على مدار 18 عامًا من العمل والالتزام.\nنوفر لك كل احتياجات البيت تحت سقف واحد من الورقيات والمنظفات والمساحيق والبلاستيك والأدوات المنزلية والعناية الشخصية.\nرسالتنا هي تقديم منتجات مضمونة بأفضل جودة وتنوع مستمر مع مراجعة الأسعار النهائية بدقة عبر فريق المبيعات وتوصيل سريع حتى باب بيتك.',
+    'منذ عام 2008 ومعرض طابا يضع ثقة الأسرة المصرية في المقام الأول على مدار 19 عامًا من العمل والالتزام.\nنوفر لك كل احتياجات البيت تحت سقف واحد من الورقيات والمنظفات والمساحيق والبلاستيك والأدوات المنزلية والعناية الشخصية.\nرسالتنا هي تقديم منتجات مضمونة بأفضل جودة وتنوع مستمر مع مراجعة الأسعار النهائية بدقة عبر فريق المبيعات وتوصيل سريع حتى باب بيتك.',
   homeSectionOrder: ['newest', 'mostRequested', 'featured'],
-  isTrialMode: false,
-  allowTrialQuickLogin: false,
   allowCustomerOrderEdit: true,
   allowCustomerOrderCancel: true,
   allowProductReviews: true,
   splashEnabled: true,
   splashTitle: 'شكرًا لثقتكم بنا',
-  splashSubtitle: 'على مدار 18 عامًا منذ 2008 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.',
+  splashSubtitle: 'على مدار 19 عامًا منذ 2008 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.',
   splashButtonText: 'أكمل التسوق',
   socialLinks: {
-    websiteUrl: '',
+    websiteUrl: 'https://taba-store.com',
     facebookUrl: 'https://www.facebook.com/share/19rVGHA31S/?mibextid=wwXIfr',
-    messengerUrl: 'https://m.me',
-    instagramUrl: 'https://www.instagram.com',
+    messengerUrl: '',
+    instagramUrl: '',
     tiktokUrl: 'https://www.tiktok.com/@taba_store_?_r=1&_t=ZS-9Bba5C2Rkog',
     googleMapsUrl: 'https://maps.app.goo.gl/R8rNN6XkMetd213FA?g_st=ic',
   },
@@ -638,6 +644,7 @@ export const INITIAL_SETTINGS: StoreSettings = {
     cardRadius: 'soft',
     desktopColumns: 4,
     headerStyle: 'curved-arch',
+    bannerDisplayMode: 'carousel-only',
     showTopNoticeBar: true,
     topNoticeText: 'مرحبًا بكم في معرض طابا · التوصيل السريع والدفع عند الاستلام بعد تأكيد الإجمالي عبر واتساب',
     showHeaderSocials: true,
@@ -659,7 +666,7 @@ export const INITIAL_SETTINGS: StoreSettings = {
   copy: {
     headerMotto: 'طابا ... دايمًا الأقرب ليك',
     footerMotto: 'طابا ... دايمًا معاك',
-    copyrightText: '18 عامًا من الثقة منذ 2008 · جميع الحقوق محفوظة',
+    copyrightText: '19 عامًا من الثقة منذ 2008 · جميع الحقوق محفوظة',
     searchPlaceholder: 'ابحث عن منتج (ورقيات، مساحيق، منظفات، بلاستيك...)',
     allCategoryLabel: 'الكل',
     specialOffersTileLabel: 'عروض خاصة',
@@ -681,70 +688,3 @@ export const INITIAL_SETTINGS: StoreSettings = {
   privacyPolicyText:
     'تُستخدم بيانات العميل (الاسم، الهاتف، العنوان) حصريًا لتجهيز الطلبات والتواصل لتأكيد الإجمالي والتوصيل.\nلا يطّلع أي عميل على طلبات أو بيانات عملاء آخرين، وتتم متابعة الطلب برقم الطلب ورقم الهاتف معًا.\nالوصول إلى بيانات الطلبات داخل لوحة الإدارة مقيد بصلاحيات المالك والمديرين والموظفين المصرح لهم فقط.',
 };
-
-export const TRIAL_STAFF_BLUEPRINTS: Array<{
-  id: string;
-  name: string;
-  username: string;
-  role: StaffUser['role'];
-  trialSeedKey: string;
-  permissions: StaffUser['permissions'];
-}> = [
-  {
-    id: 'staff-owner',
-    name: 'مالك معرض طابا',
-    username: 'owner',
-    role: 'owner',
-    trialSeedKey: 'taba1234',
-    permissions: {
-      manageProducts: true,
-      manageOrders: true,
-      cancelOrders: true,
-      manageOffers: true,
-      manageHomepage: true,
-      manageDelivery: true,
-      manageReviews: true,
-      viewReports: true,
-      manageStaff: true,
-      viewAuditLog: true,
-    },
-  },
-  {
-    id: 'staff-manager',
-    name: 'أ. طارق (مدير المعرض)',
-    username: 'manager',
-    role: 'manager',
-    trialSeedKey: 'taba1234',
-    permissions: {
-      manageProducts: true,
-      manageOrders: true,
-      cancelOrders: true,
-      manageOffers: true,
-      manageHomepage: true,
-      manageDelivery: true,
-      manageReviews: true,
-      viewReports: true,
-      manageStaff: false,
-      viewAuditLog: false,
-    },
-  },
-  {
-    id: 'staff-emp',
-    name: 'كريم (موظف المبيعات)',
-    username: 'staff',
-    role: 'employee',
-    trialSeedKey: 'taba1234',
-    permissions: {
-      manageProducts: false,
-      manageOrders: true,
-      cancelOrders: false,
-      manageOffers: false,
-      manageHomepage: false,
-      manageDelivery: false,
-      manageReviews: true,
-      viewReports: false,
-      manageStaff: false,
-      viewAuditLog: false,
-    },
-  },
-];

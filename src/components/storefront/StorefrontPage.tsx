@@ -1,17 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
+  BellRing,
   CheckCircle2,
   Clock,
+  Flame,
   HelpCircle,
   Info,
   Layers,
   MapPin,
   MessageCircle,
+  MessageSquareHeart,
   MessageSquareWarning,
   Package,
   PackageSearch,
+  Phone,
   RefreshCw,
+  SearchX,
   Shield,
   ShieldCheck,
   Sparkles,
@@ -19,8 +24,12 @@ import {
   Star,
   Truck,
   Utensils,
+  Video,
   Wrench,
+  X,
 } from 'lucide-react';
+import { AnimatePresence, motion } from 'motion/react';
+import { BrandLogo } from '../BrandLogo';
 import { useTaba } from '../../context/TabaContext';
 import { AvailabilityStatus, Banner, Product, ProductVisualKind } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
@@ -28,16 +37,29 @@ import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 import { BannerCarousel } from './BannerCarousel';
 import { CartDrawer } from './CartDrawer';
 import { FavoritesDrawer } from './FavoritesDrawer';
+import { GuideVideoModal } from './GuideVideoModal';
 import { InfoHubModal, InfoHubTab } from './InfoHubModal';
+import { MissingProductModal } from './MissingProductModal';
+import { OffersModal } from './OffersModal';
 import { OrderTrackingModal } from './OrderTrackingModal';
 import { ProductCard } from './ProductCard';
 import { ProductDetailModal } from './ProductDetailModal';
+import { ProductFullPage } from './ProductFullPage';
+import { SiteFeedbackModal } from './SiteFeedbackModal';
 import { SplashOverlay } from './SplashOverlay';
 import { StoreFooter } from './StoreFooter';
 import { StoreHeader } from './StoreHeader';
 
 export const StorefrontPage: React.FC = () => {
-  const { products, categories, zones, settings, setCurrentView } = useTaba();
+  const {
+    products,
+    categories,
+    zones,
+    settings,
+    setCurrentView,
+    orderStatusAlerts,
+    dismissOrderStatusAlert,
+  } = useTaba();
   const resolvedTheme = resolveSiteTheme(settings.theme);
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -45,16 +67,34 @@ export const StorefrontPage: React.FC = () => {
   const [availabilityFilter, setAvailabilityFilter] = useState<'all' | AvailabilityStatus>('all');
   const [quickFilter, setQuickFilter] = useState<'all' | 'new' | 'offer'>('all');
   const [sortBy, setSortBy] = useState<'default' | 'mostRequested' | 'newest' | 'nameAsc'>('default');
-  const [isDark, setIsDark] = useState<boolean>(false);
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('taba_store_theme_v1') !== 'light';
+    } catch {
+      return true;
+    }
+  });
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [toastProduct, setToastProduct] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [activeFullProduct, setActiveFullProduct] = useState<Product | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
   const [isFavoritesOpen, setIsFavoritesOpen] = useState(false);
   const [isTrackingOpen, setIsTrackingOpen] = useState(false);
-  const [trackingPrefill, setTrackingPrefill] = useState<{ orderNumber: string; phone: string }>({
+  const [isOffersOpen, setIsOffersOpen] = useState(false);
+  const [missingProductState, setMissingProductState] = useState<{ open: boolean; query: string }>({
+    open: false,
+    query: '',
+  });
+  const [isGuideVideoOpen, setIsGuideVideoOpen] = useState(false);
+  const [isSiteFeedbackOpen, setIsSiteFeedbackOpen] = useState(false);
+  const [trackingPrefill, setTrackingPrefill] = useState<{
+    orderNumber: string;
+    phone: string;
+    trackingSecret?: string;
+  }>({
     orderNumber: '',
     phone: '',
   });
@@ -92,7 +132,27 @@ export const StorefrontPage: React.FC = () => {
     } else {
       root.classList.remove('dark');
     }
+    try {
+      localStorage.setItem('taba_store_theme_v1', isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage write errors
+    }
   }, [isDark, settings.theme.showDarkModeToggle]);
+
+  const openFullProductPage = (prod: Product) => {
+    setSelectedProduct(null);
+    setActiveFullProduct(prod);
+    if (window.location.hash !== `#product-${prod.id}`) {
+      window.history.replaceState(null, '', `#product-${prod.id}`);
+    }
+  };
+
+  const closeFullProductPage = () => {
+    setActiveFullProduct(null);
+    if (window.location.hash.startsWith('#product-')) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+  };
 
   useEffect(() => {
     const openProductFromHash = () => {
@@ -101,7 +161,7 @@ export const StorefrontPage: React.FC = () => {
         const prodId = hash.slice('#product-'.length);
         const match = products.find((p) => p.id === prodId && p.isVisible);
         if (match) {
-          setSelectedProduct(match);
+          setActiveFullProduct(match);
         }
       }
     };
@@ -211,7 +271,8 @@ export const StorefrontPage: React.FC = () => {
           <div key={p.id} className="w-[185px] shrink-0 snap-start md:w-auto">
             <ProductCard
               product={p}
-              onOpenDetail={setSelectedProduct}
+              onOpenDetail={openFullProductPage}
+              onQuickView={setSelectedProduct}
               onQuickAddFeedback={triggerAddToast}
             />
           </div>
@@ -224,7 +285,14 @@ export const StorefrontPage: React.FC = () => {
     if (key === 'newest') {
       if (!settings.theme.showNewestSection) return null;
       return (
-        <section key="newest" className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8">
+        <motion.section
+          key="newest"
+          initial={{ opacity: 0, y: 14 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.1 }}
+          transition={{ duration: 0.28 }}
+          className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8"
+        >
           <div className="flex flex-wrap items-end justify-between gap-4 mb-4">
             <h3
               className={`text-xl font-extrabold text-[#17243e] dark:text-[#eaf0fd] border-r-[5px] ${resolvedTheme.sectionBorder} pr-3`}
@@ -240,14 +308,21 @@ export const StorefrontPage: React.FC = () => {
             </button>
           </div>
           {renderShowcaseRow(newestProducts)}
-        </section>
+        </motion.section>
       );
     }
 
     if (key === 'mostRequested') {
       if (!settings.theme.showMostRequestedSection) return null;
       return (
-        <section key="mostRequested" className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8">
+        <motion.section
+          key="mostRequested"
+          initial={{ opacity: 0, y: 14 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true, amount: 0.1 }}
+          transition={{ duration: 0.28 }}
+          className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8"
+        >
           <div className="flex flex-wrap items-end justify-between gap-4 mb-4">
             <h3
               className={`text-xl font-extrabold text-[#17243e] dark:text-[#eaf0fd] border-r-[5px] ${resolvedTheme.sectionBorder} pr-3`}
@@ -256,13 +331,20 @@ export const StorefrontPage: React.FC = () => {
             </h3>
           </div>
           {renderShowcaseRow(mostRequestedProducts)}
-        </section>
+        </motion.section>
       );
     }
 
     if (!settings.theme.showFeaturedSection) return null;
     return (
-      <section key="featured" className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8">
+      <motion.section
+        key="featured"
+        initial={{ opacity: 0, y: 14 }}
+        whileInView={{ opacity: 1, y: 0 }}
+        viewport={{ once: true, amount: 0.1 }}
+        transition={{ duration: 0.28 }}
+        className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-8"
+      >
         <div className="flex flex-wrap items-end justify-between gap-4 mb-4">
           <h3
             className={`text-xl font-extrabold text-[#17243e] dark:text-[#eaf0fd] border-r-[5px] ${resolvedTheme.sectionBorder} pr-3`}
@@ -271,14 +353,14 @@ export const StorefrontPage: React.FC = () => {
           </h3>
           <button
             type="button"
-            onClick={() => setQuickFilter('offer')}
+            onClick={() => setIsOffersOpen(true)}
             className="text-xs sm:text-sm font-semibold text-[#d9273e] hover:underline cursor-pointer"
           >
-            تصفح العروض الحالية
+            تصفح صفحة العروض الحالية
           </button>
         </div>
         {renderShowcaseRow(featuredProducts)}
-      </section>
+      </motion.section>
     );
   };
 
@@ -287,9 +369,10 @@ export const StorefrontPage: React.FC = () => {
       <div className="min-h-screen bg-gradient-to-b from-[#0b347e] via-[#1554b9] to-[#0a2d6b] text-white flex flex-col items-center justify-center p-5">
         <div className="w-full max-w-xl rounded-3xl bg-white text-slate-900 p-7 sm:p-10 shadow-2xl border border-white/30 text-center space-y-5">
           <div className="flex justify-center">
-            <img
-              src={settings.brandLogoUrl || '/assets/aistudio/IMG_0035_58f5bab1.jpeg'}
+            <BrandLogo
+              src={settings.brandLogoUrl}
               alt="شعار معرض طابا"
+              priority="high"
               className="h-16 sm:h-20 w-auto object-contain"
             />
           </div>
@@ -321,7 +404,8 @@ export const StorefrontPage: React.FC = () => {
               <a
                 href={buildGeneralWhatsAppUrl(
                   'السلام عليكم، أتواصل معكم بخصوص متجر معرض طابا.',
-                  settings.whatsappNumber
+                  settings.whatsappNumber,
+                  settings.businessHours
                 )}
                 target="_blank"
                 rel="noopener noreferrer"
@@ -344,7 +428,7 @@ export const StorefrontPage: React.FC = () => {
           </div>
 
           <div className="pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
-            <span>معرض طابا · 18 عامًا من الثقة</span>
+            <span>معرض طابا · 19 عامًا من الثقة</span>
             <button
               type="button"
               onClick={() => setCurrentView('admin')}
@@ -360,6 +444,7 @@ export const StorefrontPage: React.FC = () => {
           isOpen={isTrackingOpen}
           initialOrderNumber={trackingPrefill.orderNumber}
           initialPhone={trackingPrefill.phone}
+          initialTrackingSecret={trackingPrefill.trackingSecret}
           onClose={() => setIsTrackingOpen(false)}
           onOpenCart={() => {}}
         />
@@ -375,22 +460,40 @@ export const StorefrontPage: React.FC = () => {
 
       <StoreHeader
         searchQuery={searchQuery}
-        onSearchChange={setSearchQuery}
+        onSearchChange={(q) => {
+          setSearchQuery(q);
+          if (activeFullProduct && q.trim()) closeFullProductPage();
+        }}
         selectedCategoryId={selectedCategoryId}
         onSelectCategory={(id) => {
+          closeFullProductPage();
           setQuickFilter('all');
           setSelectedCategoryId(id);
-          catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          window.setTimeout(() => {
+            catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 60);
         }}
-        onQuickViewProduct={setSelectedProduct}
+        onQuickViewProduct={openFullProductPage}
         onQuickAddToast={triggerAddToast}
         onShowOffersFilter={() => {
+          closeFullProductPage();
           setSelectedCategoryId('all');
           setQuickFilter('offer');
-          catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          window.setTimeout(() => {
+            catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 60);
         }}
+        onOpenOffersPage={() => setIsOffersOpen(true)}
+        onOpenMissingProduct={(prefill) =>
+          setMissingProductState({ open: true, query: prefill ?? searchQuery })
+        }
+        onOpenGuideVideo={() => setIsGuideVideoOpen(true)}
+        onOpenSiteFeedback={() => setIsSiteFeedbackOpen(true)}
         onShowAllResults={() => {
-          catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          closeFullProductPage();
+          window.setTimeout(() => {
+            catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 60);
         }}
         onOpenCart={() => setIsCartOpen(true)}
         onOpenFavorites={() => setIsFavoritesOpen(true)}
@@ -404,6 +507,66 @@ export const StorefrontPage: React.FC = () => {
       />
 
       <main className="flex-1">
+        {activeFullProduct ? (
+          <ProductFullPage
+            product={activeFullProduct}
+            onBack={closeFullProductPage}
+            onOpenCart={() => setIsCartOpen(true)}
+            onSelectProduct={openFullProductPage}
+          />
+        ) : (
+          <>
+        {/* Live Customer Order Status Updates Banner */}
+        <AnimatePresence>
+          {orderStatusAlerts.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-3 space-y-2"
+            >
+              {orderStatusAlerts.map((alert) => (
+                <div
+                  key={alert.id}
+                  className="rounded-2xl bg-gradient-to-l from-[#0b347e] to-[#1554b9] text-white px-4 py-3 shadow-lg flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+                    <BellRing className="w-5 h-5 text-amber-300 shrink-0" />
+                    <span>
+                      تحديث لطلبك رقم ({alert.orderNumber}): تغيّرت الحالة إلى{' '}
+                      <strong className="text-amber-300">«{alert.newStatus}»</strong>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTrackingPrefill({
+                          orderNumber: alert.orderNumber,
+                          phone: alert.phone,
+                        });
+                        setIsTrackingOpen(true);
+                        dismissOrderStatusAlert(alert.id);
+                      }}
+                      className="px-3 py-1.5 rounded-xl bg-white text-[#0b347e] text-xs font-extrabold cursor-pointer hover:bg-slate-100"
+                    >
+                      متابعة الطلب
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => dismissOrderStatusAlert(alert.id)}
+                      aria-label="إغلاق التنبيه"
+                      className="w-7 h-7 rounded-lg bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {/* 3-Banner Block: 1 Wide Carousel + 2 Side-by-Side Promo Banners */}
         {settings.theme.showBanners && <BannerCarousel onBannerAction={handleBannerAction} />}
 
@@ -413,6 +576,83 @@ export const StorefrontPage: React.FC = () => {
             {settings.storeTagline}
           </p>
         )}
+
+        {/* Quick Customer Services Strip */}
+        <section className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-2">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setIsOffersOpen(true)}
+              className="rounded-2xl border border-red-200 dark:border-red-900/60 bg-gradient-to-l from-red-50 to-white dark:from-red-950/40 dark:to-[#16203a] p-3 sm:p-3.5 text-right flex items-center gap-3 hover:-translate-y-0.5 transition-all shadow-xs cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-xl bg-[#d9273e] text-white flex items-center justify-center shrink-0">
+                <Flame className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-[#d9273e] truncate">
+                  صفحة العروض الحالية
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                  عروض وخصومات طابا الحصرية
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setMissingProductState({ open: true, query: searchQuery })}
+              className="rounded-2xl border border-blue-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] p-3 sm:p-3.5 text-right flex items-center gap-3 hover:-translate-y-0.5 transition-all shadow-xs cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-xl bg-[#0b347e] text-white flex items-center justify-center shrink-0">
+                <SearchX className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-[#0b347e] dark:text-blue-300 truncate">
+                  مش لاقي المنتج؟
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                  اطلبه أو اقترح إضافته بالصورة
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsGuideVideoOpen(true)}
+              className="rounded-2xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] p-3 sm:p-3.5 text-right flex items-center gap-3 hover:-translate-y-0.5 transition-all shadow-xs cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-xl bg-[#1554b9] text-white flex items-center justify-center shrink-0">
+                <Video className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-[#17243e] dark:text-white truncate">
+                  فيديو شرح الطلب
+                </div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400 truncate">
+                  كيف تطلب وتتابع خطوة بخطوة
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsSiteFeedbackOpen(true)}
+              className="rounded-2xl border border-emerald-200 dark:border-emerald-900/50 bg-emerald-50/50 dark:bg-emerald-950/20 p-3 sm:p-3.5 text-right flex items-center gap-3 hover:-translate-y-0.5 transition-all shadow-xs cursor-pointer"
+            >
+              <span className="w-10 h-10 rounded-xl bg-[#168b53] text-white flex items-center justify-center shrink-0">
+                <MessageSquareHeart className="w-5 h-5" />
+              </span>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-extrabold text-emerald-900 dark:text-emerald-300 truncate">
+                  قيّم تجربة الموقع
+                </div>
+                <div className="text-[11px] text-emerald-800/80 dark:text-emerald-400 truncate">
+                  رأيك يساعدنا على تطوير طابا
+                </div>
+              </div>
+            </button>
+          </div>
+        </section>
 
         {/* Categories Cards Strip (matching mockup including عروض خاصة) */}
         {settings.theme.showCategoriesStrip && (
@@ -613,12 +853,35 @@ export const StorefrontPage: React.FC = () => {
 
             {filteredProducts.length === 0 ? (
               <div
-                className={`${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] p-12 text-center space-y-2`}
+                className={`${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] p-10 text-center space-y-3`}
               >
                 <div className="text-base font-bold">لا توجد منتجات مطابقة لبحثك</div>
                 <p className="text-xs sm:text-sm text-[#69758d] dark:text-[#9aa8c7]">
-                  جرّب البحث بكلمة أخرى أو تصفح قسم «الكل».
+                  جرّب البحث بكلمة أخرى أو اطلب توفير المنتج مباشرة من إدارة معرض طابا.
                 </p>
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setMissingProductState({ open: true, query: searchQuery })}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-extrabold cursor-pointer"
+                  >
+                    <SearchX className="w-4 h-4" />
+                    <span>مش لاقي المنتج؟ اطلبه أو اقترح إضافته الآن</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSelectedCategoryId('all');
+                      setAvailabilityFilter('all');
+                      setQuickFilter('all');
+                      setSortBy('default');
+                    }}
+                    className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                  >
+                    عرض كل التشكيلة
+                  </button>
+                </div>
               </div>
             ) : (
               <div className={`grid grid-cols-2 ${resolvedTheme.desktopGridCols} gap-3 sm:gap-4`}>
@@ -626,7 +889,8 @@ export const StorefrontPage: React.FC = () => {
                   <ProductCard
                     key={p.id}
                     product={p}
-                    onOpenDetail={setSelectedProduct}
+                    onOpenDetail={openFullProductPage}
+                    onQuickView={setSelectedProduct}
                     onQuickAddFeedback={triggerAddToast}
                   />
                 ))}
@@ -711,7 +975,7 @@ export const StorefrontPage: React.FC = () => {
                 <Info className={`w-6 h-6 ${resolvedTheme.primaryText}`} />
                 <div className="text-xs sm:text-sm font-bold">من نحن</div>
                 <p className="text-[11px] text-[#69758d] dark:text-[#9aa8c7]">
-                  18 عامًا منذ 2008
+                  19 عامًا منذ 2008
                 </p>
               </button>
 
@@ -779,7 +1043,11 @@ export const StorefrontPage: React.FC = () => {
               </button>
 
               <a
-                href={buildGeneralWhatsAppUrl(undefined, settings.whatsappNumber)}
+                href={buildGeneralWhatsAppUrl(
+                  undefined,
+                  settings.whatsappNumber,
+                  settings.businessHours
+                )}
                 target="_blank"
                 rel="noopener noreferrer"
                 className={`${resolvedTheme.cardRadius} border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 p-4 text-right space-y-2 hover:-translate-y-0.5 transition-all shadow-[0_6px_18px_rgba(20,45,90,0.045)]`}
@@ -792,8 +1060,23 @@ export const StorefrontPage: React.FC = () => {
                   {settings.whatsappNumber}
                 </p>
               </a>
+
+              <a
+                href={`tel:${settings.whatsappNumber}`}
+                className={`${resolvedTheme.cardRadius} border border-blue-200 dark:border-blue-900 bg-blue-50/70 dark:bg-blue-950/30 p-4 text-right space-y-2 hover:-translate-y-0.5 transition-all shadow-[0_6px_18px_rgba(20,45,90,0.045)]`}
+              >
+                <Phone className="w-6 h-6 text-[#0b347e] dark:text-blue-300" />
+                <div className="text-xs sm:text-sm font-bold text-[#0b347e] dark:text-blue-200">
+                  اتصال هاتفي مباشر
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                  {settings.whatsappNumber}
+                </p>
+              </a>
             </div>
           </section>
+        )}
+          </>
         )}
       </main>
 
@@ -803,19 +1086,24 @@ export const StorefrontPage: React.FC = () => {
           setIsTrackingOpen(true);
         }}
         onOpenInfoHub={(tab) => setInfoHubState({ open: true, tab })}
+        onOpenOffersPage={() => setIsOffersOpen(true)}
+        onOpenMissingProduct={() => setMissingProductState({ open: true, query: '' })}
+        onOpenGuideVideo={() => setIsGuideVideoOpen(true)}
+        onOpenSiteFeedback={() => setIsSiteFeedbackOpen(true)}
       />
 
       <ProductDetailModal
         product={selectedProduct}
         onClose={() => setSelectedProduct(null)}
         onOpenCart={() => setIsCartOpen(true)}
+        onOpenFullPage={openFullProductPage}
       />
 
       <CartDrawer
         isOpen={isCartOpen}
         onClose={() => setIsCartOpen(false)}
-        onOpenTrackingWithOrder={(orderNumber, phone) => {
-          setTrackingPrefill({ orderNumber, phone });
+        onOpenTrackingWithOrder={(orderNumber, phone, trackingSecret) => {
+          setTrackingPrefill({ orderNumber, phone, trackingSecret });
           setIsTrackingOpen(true);
         }}
       />
@@ -823,13 +1111,14 @@ export const StorefrontPage: React.FC = () => {
       <FavoritesDrawer
         isOpen={isFavoritesOpen}
         onClose={() => setIsFavoritesOpen(false)}
-        onSelectProduct={(p) => setSelectedProduct(p)}
+        onSelectProduct={openFullProductPage}
       />
 
       <OrderTrackingModal
         isOpen={isTrackingOpen}
         initialOrderNumber={trackingPrefill.orderNumber}
         initialPhone={trackingPrefill.phone}
+        initialTrackingSecret={trackingPrefill.trackingSecret}
         onClose={() => setIsTrackingOpen(false)}
         onOpenCart={() => setIsCartOpen(true)}
         onOpenReturnForm={(ordNum, ph) =>
@@ -845,29 +1134,65 @@ export const StorefrontPage: React.FC = () => {
         onClose={() => setInfoHubState((prev) => ({ ...prev, open: false }))}
       />
 
+      <OffersModal
+        isOpen={isOffersOpen}
+        onClose={() => setIsOffersOpen(false)}
+        onOpenProduct={openFullProductPage}
+        onQuickAddFeedback={triggerAddToast}
+      />
+
+      <MissingProductModal
+        isOpen={missingProductState.open}
+        initialQuery={missingProductState.query}
+        onClose={() => setMissingProductState((prev) => ({ ...prev, open: false }))}
+      />
+
+      <GuideVideoModal
+        isOpen={isGuideVideoOpen}
+        onClose={() => setIsGuideVideoOpen(false)}
+        onStartShopping={() => {
+          catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }}
+        onOpenTracking={() => {
+          setTrackingPrefill({ orderNumber: '', phone: '' });
+          setIsTrackingOpen(true);
+        }}
+        onOpenMissingProduct={() => setMissingProductState({ open: true, query: '' })}
+      />
+
+      <SiteFeedbackModal
+        isOpen={isSiteFeedbackOpen}
+        onClose={() => setIsSiteFeedbackOpen(false)}
+      />
+
       {/* Live Toast Feedback when adding products to Cart */}
-      {toastProduct && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="fixed bottom-5 right-4 z-40 max-w-xs sm:max-w-sm rounded-2xl bg-[#0b347e] text-white px-4 py-3 shadow-2xl border border-white/15 flex items-center justify-between gap-3 no-print"
-        >
-          <div className="flex items-center gap-2 min-w-0">
-            <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
-            <span className="text-xs font-semibold truncate">تمت إضافة «{toastProduct}» للسلة</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setToastProduct(null);
-              setIsCartOpen(true);
-            }}
-            className="text-xs font-extrabold text-amber-300 hover:underline shrink-0 cursor-pointer"
+      <AnimatePresence>
+        {toastProduct && (
+          <motion.div
+            initial={{ opacity: 0, y: 18, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 12, scale: 0.96 }}
+            role="status"
+            aria-live="polite"
+            className="fixed bottom-5 right-4 z-40 max-w-xs sm:max-w-sm rounded-2xl bg-[#0b347e] text-white px-4 py-3 shadow-2xl border border-white/15 flex items-center justify-between gap-3 no-print"
           >
-            عرض السلة
-          </button>
-        </div>
-      )}
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+              <span className="text-xs font-semibold truncate">تمت إضافة «{toastProduct}» للسلة</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setToastProduct(null);
+                setIsCartOpen(true);
+              }}
+              className="text-xs font-extrabold text-amber-300 hover:underline shrink-0 cursor-pointer"
+            >
+              عرض السلة
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Floating Scroll-to-Top & Direct Quick WhatsApp Order Controls */}
       <div className="fixed bottom-5 left-4 z-40 flex flex-col items-end gap-2.5 no-print">
@@ -885,7 +1210,8 @@ export const StorefrontPage: React.FC = () => {
         <a
           href={buildGeneralWhatsAppUrl(
             'السلام عليكم، أرغب في عمل طلب سريع من معرض طابا.',
-            settings.whatsappNumber
+            settings.whatsappNumber,
+            settings.businessHours
           )}
           target="_blank"
           rel="noopener noreferrer"

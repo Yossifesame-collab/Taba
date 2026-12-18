@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  Clock,
   Database,
   Download,
   HelpCircle,
@@ -13,6 +14,17 @@ import {
 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { ComplaintSuggestion, DeliveryZone, ReturnRequest } from '../../types/taba';
+import { getStoreBusinessHoursStatus } from '../../utils/whatsapp';
+
+const WEEKDAYS_AR: Array<{ day: number; label: string }> = [
+  { day: 6, label: 'السبت' },
+  { day: 0, label: 'الأحد' },
+  { day: 1, label: 'الاثنين' },
+  { day: 2, label: 'الثلاثاء' },
+  { day: 3, label: 'الأربعاء' },
+  { day: 4, label: 'الخميس' },
+  { day: 5, label: 'الجمعة' },
+];
 
 export const AdminDeliverySettings: React.FC = () => {
   const {
@@ -30,7 +42,9 @@ export const AdminDeliverySettings: React.FC = () => {
     deleteFaq,
     exportJsonBackup,
     importJsonBackup,
+    currentStaff,
   } = useTaba();
+  const isOwner = currentStaff?.role === 'owner';
 
   const [zoneName, setZoneName] = useState('');
   const [zoneFee, setZoneFee] = useState(30);
@@ -88,13 +102,31 @@ export const AdminDeliverySettings: React.FC = () => {
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = () => {
-      const res = importJsonBackup(String(reader.result));
+    reader.onload = async () => {
+      const res = await importJsonBackup(String(reader.result), isOwner ? 'all' : 'settings');
       setBackupMessage(
-        res.ok ? 'تمت استعادة البيانات من النسخة الاحتياطية بنجاح.' : res.error ?? 'فشلت الاستعادة'
+        res.ok
+          ? isOwner
+            ? 'تمت استعادة البيانات من النسخة الاحتياطية بنجاح.'
+            : 'تمت استعادة الإعدادات ومناطق التوصيل والسياسات من الملف بنجاح.'
+          : res.error ?? 'فشلت الاستعادة'
       );
     };
     reader.readAsText(file);
+  };
+
+  const hoursStatus = getStoreBusinessHoursStatus(settings.businessHours);
+  const toggleClosedWeekday = (day: number) => {
+    const current = settings.businessHours.closedWeekDays || [];
+    const next = current.includes(day)
+      ? current.filter((d) => d !== day)
+      : [...current, day];
+    updateSettings({
+      businessHours: {
+        ...settings.businessHours,
+        closedWeekDays: next,
+      },
+    });
   };
 
   return (
@@ -241,8 +273,132 @@ export const AdminDeliverySettings: React.FC = () => {
             checked={settings.splashEnabled}
             onChange={(e) => updateSettings({ splashEnabled: e.target.checked })}
           />
-          <span>تفعيل شاشة الترحيب (18 عامًا من الثقة منذ 2008) عند دخول المتجر</span>
+          <span>تفعيل شاشة الترحيب (19 عامًا من الثقة منذ 2008) عند دخول المتجر</span>
         </label>
+      </div>
+
+      {/* Official Business Hours & Quick WhatsApp Notice */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
+          <div className="flex items-start gap-2.5">
+            <Clock className="w-5 h-5 text-[#1D4ED8] shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">
+                ساعات العمل الرسمية وتنبيه الطلب السريع عبر واتساب
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                حدّد مواعيد الفتح والغلق وأيام الإجازة الأسبوعية ليتم إضافة تنبيه تلقائي للعملاء داخل رسائل واتساب خارج أوقات العمل.
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`px-3 py-1 rounded-lg text-xs font-bold ${
+              hoursStatus.isOpenNow
+                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border border-amber-200'
+            }`}
+          >
+            {hoursStatus.enabled
+              ? hoursStatus.isOpenNow
+                ? `مفتوح الآن (${hoursStatus.formattedRange})`
+                : `خارج ساعات العمل الآن (${hoursStatus.formattedRange})`
+              : 'التنبيه التلقائي متوقف حاليًا'}
+          </span>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-800 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={settings.businessHours.enabled}
+            onChange={(e) =>
+              updateSettings({
+                businessHours: {
+                  ...settings.businessHours,
+                  enabled: e.target.checked,
+                },
+              })
+            }
+          />
+          <span>تفعيل التحقق من ساعات العمل الرسمية (بتوقيت القاهرة) في الطلب السريع عبر واتساب</span>
+        </label>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">وقت الفتح الرسمي</label>
+            <input
+              type="time"
+              value={settings.businessHours.openTime}
+              onChange={(e) =>
+                updateSettings({
+                  businessHours: {
+                    ...settings.businessHours,
+                    openTime: e.target.value || '10:00',
+                  },
+                })
+              }
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm tabular-nums"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">وقت الغلق الرسمي</label>
+            <input
+              type="time"
+              value={settings.businessHours.closeTime}
+              onChange={(e) =>
+                updateSettings({
+                  businessHours: {
+                    ...settings.businessHours,
+                    closeTime: e.target.value || '22:00',
+                  },
+                })
+              }
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm tabular-nums"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-2">
+          <div className="text-xs font-bold text-slate-700">أيام الإجازة الأسبوعية (مغلق طوال اليوم):</div>
+          <div className="flex flex-wrap gap-2">
+            {WEEKDAYS_AR.map((item) => {
+              const isClosed = settings.businessHours.closedWeekDays.includes(item.day);
+              return (
+                <button
+                  key={item.day}
+                  type="button"
+                  onClick={() => toggleClosedWeekday(item.day)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer transition-colors ${
+                    isClosed
+                      ? 'bg-[#DC2626] text-white border-[#DC2626]'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {item.label} {isClosed ? '(إجازة)' : ''}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-bold text-slate-700 mb-1">
+            نص التنبيه التلقائي في واتساب عند الطلب خارج ساعات العمل
+          </label>
+          <textarea
+            rows={2}
+            value={settings.businessHours.outsideHoursAlertText}
+            onChange={(e) =>
+              updateSettings({
+                businessHours: {
+                  ...settings.businessHours,
+                  outsideHoursAlertText: e.target.value,
+                },
+              })
+            }
+            className="w-full rounded-lg border border-slate-200 p-3 text-xs leading-relaxed"
+          />
+        </div>
       </div>
 
       {/* Delivery Zones CRUD */}
@@ -527,7 +683,7 @@ export const AdminDeliverySettings: React.FC = () => {
           </button>
           <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-800 cursor-pointer">
             <Upload className="w-4 h-4 text-[#1D4ED8]" />
-            <span>استعادة من ملف JSON</span>
+            <span>{isOwner ? 'استعادة من ملف JSON' : 'استعادة الإعدادات والتوصيل من JSON'}</span>
             <input type="file" accept=".json,application/json" onChange={handleImportBackup} className="hidden" />
           </label>
         </div>

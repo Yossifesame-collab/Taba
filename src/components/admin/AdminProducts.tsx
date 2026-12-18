@@ -1,11 +1,28 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, Edit3, ImagePlus, Plus, Search, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowDown, ArrowUp, Check, Edit3, ImagePlus, Palette, Plus, Ruler, Search, Trash2, X } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
-import { AvailabilityStatus, Product, ProductVisualKind } from '../../types/taba';
-import { compressImageToWebP, formatBytes } from '../../utils/imageProcessor';
+import {
+  AvailabilityStatus,
+  MissingProductRequest,
+  Product,
+  ProductColorOption,
+  ProductSizeOption,
+  ProductVisualKind,
+} from '../../types/taba';
+import { formatBytes, uploadImageWithFallback } from '../../utils/imageProcessor';
 import { ProductVisual } from '../ProductVisual';
 
-export const AdminProducts: React.FC = () => {
+interface AdminProductsProps {
+  focusedProductId?: string | null;
+  prefillMissingRequest?: MissingProductRequest | null;
+  onClearPrefillMissing?: () => void;
+}
+
+export const AdminProducts: React.FC<AdminProductsProps> = ({
+  focusedProductId,
+  prefillMissingRequest,
+  onClearPrefillMissing,
+}) => {
   const {
     products,
     categories,
@@ -15,11 +32,16 @@ export const AdminProducts: React.FC = () => {
     updateCategoryDetails,
     moveCategory,
     deleteCategory,
+    updateMissingProductStatus,
   } = useTaba();
+
+  const lastFocusedRef = React.useRef<string | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [shortDescription, setShortDescription] = useState('');
+  const [unitOrSize, setUnitOrSize] = useState('');
+  const [details, setDetails] = useState('');
   const [categoryId, setCategoryId] = useState(categories[0]?.id ?? '');
   const [availability, setAvailability] = useState<AvailabilityStatus>('متوفر');
   const [stockQty, setStockQty] = useState(20);
@@ -34,6 +56,19 @@ export const AdminProducts: React.FC = () => {
   const [originalImageUrl, setOriginalImageUrl] = useState<string | undefined>(undefined);
   const [keepOriginalImage, setKeepOriginalImage] = useState(false);
   const [compressionInfo, setCompressionInfo] = useState<string | null>(null);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [savingProduct, setSavingProduct] = useState(false);
+  const [saveFeedback, setSaveFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [linkedMissingId, setLinkedMissingId] = useState<string | null>(null);
+
+  const [colorOptions, setColorOptions] = useState<ProductColorOption[]>([]);
+  const [newColorName, setNewColorName] = useState('');
+  const [newColorHex, setNewColorHex] = useState('#0b347e');
+  const [sizeOptions, setSizeOptions] = useState<ProductSizeOption[]>([]);
+  const [newSizeLabel, setNewSizeLabel] = useState('');
+  const [newSizeDelta, setNewSizeDelta] = useState('');
+  const [galleryImages, setGalleryImages] = useState<string[]>([]);
+  const [uploadingGallery, setUploadingGallery] = useState(false);
 
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newCategoryIcon, setNewCategoryIcon] = useState<ProductVisualKind>('personalcare');
@@ -60,6 +95,8 @@ export const AdminProducts: React.FC = () => {
     setEditingId(null);
     setName('');
     setShortDescription('');
+    setUnitOrSize('');
+    setDetails('');
     setCategoryId(categories[0]?.id ?? '');
     setAvailability('متوفر');
     setStockQty(20);
@@ -73,12 +110,23 @@ export const AdminProducts: React.FC = () => {
     setImageUrl(undefined);
     setOriginalImageUrl(undefined);
     setCompressionInfo(null);
+    setLinkedMissingId(null);
+    setColorOptions([]);
+    setNewColorName('');
+    setNewColorHex('#0b347e');
+    setSizeOptions([]);
+    setNewSizeLabel('');
+    setNewSizeDelta('');
+    setGalleryImages([]);
+    onClearPrefillMissing?.();
   };
 
   const loadForEdit = (prod: Product) => {
     setEditingId(prod.id);
     setName(prod.name);
     setShortDescription(prod.shortDescription);
+    setUnitOrSize(prod.unitOrSize ?? '');
+    setDetails(prod.details ?? '');
     setCategoryId(prod.categoryId);
     setAvailability(prod.availability);
     setStockQty(prod.stockQty);
@@ -92,58 +140,120 @@ export const AdminProducts: React.FC = () => {
     setImageUrl(prod.imageUrl);
     setOriginalImageUrl(prod.originalImageUrl);
     setKeepOriginalImage(Boolean(prod.originalImageUrl));
+    setColorOptions(prod.colorOptions ? [...prod.colorOptions] : []);
+    setSizeOptions(prod.sizeOptions ? [...prod.sizeOptions] : []);
+    setGalleryImages(prod.galleryImages ? [...prod.galleryImages] : []);
     setCompressionInfo(prod.originalImageUrl ? 'تم الاحتفاظ بنسخة أصلية مع النسخة المضغوطة' : null);
+    setSaveFeedback(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  useEffect(() => {
+    if (!prefillMissingRequest) return;
+    setEditingId(null);
+    setName(prefillMissingRequest.productName);
+    setUnitOrSize(prefillMissingRequest.unitOrSize ?? '');
+    setShortDescription(prefillMissingRequest.notes || `منتج مضاف بناءً على طلب عميل`);
+    setDetails(prefillMissingRequest.notes ?? '');
+    setImageUrl(prefillMissingRequest.imageUrl);
+    setLinkedMissingId(prefillMissingRequest.id);
+    setSaveFeedback({
+      ok: true,
+      text: `تم تجهيز بيانات المنتج من طلب العميل («${prefillMissingRequest.productName}») — راجع السعر والقسم ثم اضغط إضافة.`,
+    });
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [prefillMissingRequest]);
+
+  React.useEffect(() => {
+    if (!focusedProductId || lastFocusedRef.current === focusedProductId) return;
+    const found = products.find((p) => p.id === focusedProductId);
+    if (found) {
+      lastFocusedRef.current = focusedProductId;
+      loadForEdit(found);
+      setTableQuery(found.name);
+    }
+  }, [focusedProductId, products]);
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setUploadingImage(true);
+    setCompressionInfo('جاري معالجة ورفع الصورة...');
     try {
-      const result = await compressImageToWebP(file, 960, 0.82);
-      setImageUrl(result.dataUrl);
+      const result = await uploadImageWithFallback(file, 'products');
+      setImageUrl(result.url);
+      setOriginalImageUrl(undefined);
 
-      if (keepOriginalImage) {
-        const reader = new FileReader();
-        reader.onload = () => setOriginalImageUrl(String(reader.result));
-        reader.readAsDataURL(file);
-      } else {
-        setOriginalImageUrl(undefined);
-      }
+      const targetLabel =
+        result.storageMode === 'firebase-storage'
+          ? 'مرفوعة على Firebase Storage (متزامنة لجميع الأجهزة)'
+          : 'محفوظة بصيغة WebP مدمجة ومضغوطة (<280KB متزامنة لجميع الأجهزة)';
 
       setCompressionInfo(
-        `تمت المعالجة (${result.format.toUpperCase()}) · ${result.width}×${result.height} · ${formatBytes(
-          result.originalBytes
-        )} ← ${formatBytes(result.compressedBytes)} (توفير ${result.savedPercent}%)${
-          keepOriginalImage ? ' + احتفاظ بالأصل' : ''
-        }`
+        `تم الرفع (${result.format.toUpperCase()}) · ${formatBytes(
+          result.compressedBytes
+        )} (توفير ${result.savedPercent}%) · ${targetLabel}`
       );
     } catch {
-      setCompressionInfo('تعذر ضغط الصورة، يرجى اختيار صورة صالحة');
+      setCompressionInfo('تعذر معالجة الصورة، يرجى اختيار صورة صالحة');
+    } finally {
+      setUploadingImage(false);
     }
   };
 
-  const handleSave = (e: React.FormEvent) => {
+  const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    saveProduct({
-      id: editingId ?? undefined,
-      name: name.trim(),
-      shortDescription: shortDescription.trim(),
-      categoryId,
-      availability,
-      stockQty,
-      lowStockThreshold,
-      internalPrice,
-      isNew,
-      isOffer,
-      isFeaturedPick,
-      isVisible,
-      visualKind,
-      imageUrl,
-      originalImageUrl: keepOriginalImage ? originalImageUrl : undefined,
-    });
-    resetForm();
+    if (!name.trim() || savingProduct) return;
+    setSavingProduct(true);
+    setSaveFeedback(null);
+    try {
+      const res = await saveProduct({
+        id: editingId ?? undefined,
+        name: name.trim(),
+        shortDescription: shortDescription.trim(),
+        unitOrSize: unitOrSize.trim() || undefined,
+        details: details.trim() || undefined,
+        colorOptions: colorOptions.length > 0 ? colorOptions : undefined,
+        sizeOptions: sizeOptions.length > 0 ? sizeOptions : undefined,
+        galleryImages: galleryImages.length > 0 ? galleryImages : undefined,
+        categoryId,
+        availability,
+        stockQty,
+        lowStockThreshold,
+        internalPrice,
+        isNew,
+        isOffer,
+        isFeaturedPick,
+        isVisible,
+        visualKind,
+        imageUrl,
+        originalImageUrl: keepOriginalImage ? originalImageUrl : undefined,
+      });
+
+      if (!res.ok) {
+        setSaveFeedback({ ok: false, text: res.error ?? 'تعذر حفظ بيانات المنتج.' });
+        return;
+      }
+
+      if (linkedMissingId) {
+        await updateMissingProductStatus(
+          linkedMissingId,
+          'تمت الإضافة للموقع',
+          `تمت إضافة المنتج «${name.trim()}» رسميًا إلى متجر طابا.`
+        );
+      }
+
+      const savedTitle = name.trim();
+      resetForm();
+      setSaveFeedback({
+        ok: true,
+        text: editingId
+          ? `تم تحديث المنتج «${savedTitle}» ومزامنة الصورة والبيانات بنجاح.`
+          : `تمت إضافة المنتج «${savedTitle}» للموقع بنجاح.`,
+      });
+    } finally {
+      setSavingProduct(false);
+    }
   };
 
   const handleAddCategory = (e: React.FormEvent) => {
@@ -343,13 +453,40 @@ export const AdminProducts: React.FC = () => {
           </div>
         </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">وصف مختصر</label>
+            <input
+              type="text"
+              value={shortDescription}
+              onChange={(e) => setShortDescription(e.target.value)}
+              placeholder="وصف واضح ومباشر يظهر تحت الاسم"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              الحجم / النوع / العبوة (اختياري)
+            </label>
+            <input
+              type="text"
+              value={unitOrSize}
+              onChange={(e) => setUnitOrSize(e.target.value)}
+              placeholder="مثال: 2 لتر / عبوة 550 منديل / قطعة واحدة"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
+            />
+          </div>
+        </div>
+
         <div>
-          <label className="block text-xs font-bold text-slate-700 mb-1">وصف مختصر</label>
-          <input
-            type="text"
-            value={shortDescription}
-            onChange={(e) => setShortDescription(e.target.value)}
-            placeholder="وصف واضح ومباشر للعميل"
+          <label className="block text-xs font-bold text-slate-700 mb-1">
+            التفاصيل والمواصفات الكاملة للمنتج (تظهر في صفحة المنتج)
+          </label>
+          <textarea
+            rows={2}
+            value={details}
+            onChange={(e) => setDetails(e.target.value)}
+            placeholder="تفاصيل الخامة، الاستخدامات، محتويات العبوة، أو أي ملاحظات تهم المشتري..."
             className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
           />
         </div>
@@ -458,8 +595,217 @@ export const AdminProducts: React.FC = () => {
             )}
           </div>
 
-          <div className="w-32 h-24 rounded-lg border border-slate-200 bg-white overflow-hidden">
-            <ProductVisual visualKind={visualKind} imageUrl={imageUrl} alt="معاينة الصورة" />
+          <div className="w-36 h-28 rounded-lg border border-slate-200 bg-white overflow-hidden">
+            <ProductVisual
+              visualKind={visualKind}
+              imageUrl={imageUrl}
+              alt="معاينة الصورة"
+              fit="contain"
+            />
+          </div>
+        </div>
+
+        {/* Optional Variants (Colors, Sizes/+price) & Extra Gallery Images */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+          <div className="text-xs font-bold text-slate-800">
+            خيارات صفحة المنتج: الألوان والمقاسات والصور الإضافية (اختياري)
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Color Options */}
+            <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <Palette className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                <span>الألوان / الأشكال المتاحة ({colorOptions.length})</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="color"
+                  value={newColorHex}
+                  onChange={(e) => setNewColorHex(e.target.value)}
+                  className="w-9 h-9 rounded border border-slate-200 cursor-pointer shrink-0 p-0.5"
+                  aria-label="اختيار درجة اللون"
+                />
+                <input
+                  type="text"
+                  value={newColorName}
+                  onChange={(e) => setNewColorName(e.target.value)}
+                  placeholder="اسم اللون (مثال: أوف وايت، كحلي)"
+                  className="flex-1 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!newColorName.trim() || colorOptions.length >= 12) return;
+                    setColorOptions((prev) => [
+                      ...prev,
+                      { name: newColorName.trim(), hex: newColorHex },
+                    ]);
+                    setNewColorName('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  إضافة
+                </button>
+              </div>
+              {colorOptions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {colorOptions.map((col, idx) => (
+                    <span
+                      key={`${col.name}-${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-full border border-slate-200 bg-slate-50 text-[11px] font-semibold"
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-slate-300"
+                        style={{ backgroundColor: col.hex }}
+                      />
+                      <span>{col.name}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setColorOptions((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                        aria-label={`حذف ${col.name}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Size / Volume Options */}
+            <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <Ruler className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                <span>المقاسات / الأحجام وفرق السعر ({sizeOptions.length})</span>
+              </div>
+              <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                <input
+                  type="text"
+                  value={newSizeLabel}
+                  onChange={(e) => setNewSizeLabel(e.target.value)}
+                  placeholder="مثال: S أو M أو L أو 2 لتر"
+                  className="flex-1 min-w-[110px] rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <input
+                  type="number"
+                  value={newSizeDelta}
+                  onChange={(e) => setNewSizeDelta(e.target.value)}
+                  placeholder="+ فرق سعر (0)"
+                  className="w-24 rounded-lg border border-slate-200 px-2 py-1.5 text-xs tabular-nums focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!newSizeLabel.trim() || sizeOptions.length >= 12) return;
+                    const deltaNum = Number(newSizeDelta);
+                    setSizeOptions((prev) => [
+                      ...prev,
+                      {
+                        label: newSizeLabel.trim(),
+                        ...(Number.isFinite(deltaNum) && deltaNum !== 0
+                          ? { priceDelta: deltaNum }
+                          : {}),
+                      },
+                    ]);
+                    setNewSizeLabel('');
+                    setNewSizeDelta('');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  إضافة
+                </button>
+              </div>
+              {sizeOptions.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {sizeOptions.map((sz, idx) => (
+                    <span
+                      key={`${sz.label}-${idx}`}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold"
+                    >
+                      <span>{sz.label}</span>
+                      {sz.priceDelta ? (
+                        <span className="text-[#1D4ED8] tabular-nums">
+                          {sz.priceDelta > 0 ? `+${sz.priceDelta}` : sz.priceDelta}
+                        </span>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSizeOptions((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        className="text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                        aria-label={`حذف ${sz.label}`}
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Extra Gallery Images */}
+          <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-800">
+                صور إضافية لمعرض المنتج ({galleryImages.length}/5)
+              </span>
+              {galleryImages.length < 5 && (
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:border-[#1D4ED8] text-xs font-semibold text-slate-700 cursor-pointer">
+                  <ImagePlus className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                  <span>{uploadingGallery ? 'جاري الرفع...' : 'إضافة صورة للمعرض'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={uploadingGallery}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setUploadingGallery(true);
+                      try {
+                        const result = await uploadImageWithFallback(file, 'products');
+                        setGalleryImages((prev) => [...prev.slice(0, 4), result.url]);
+                      } finally {
+                        setUploadingGallery(false);
+                        e.target.value = '';
+                      }
+                    }}
+                    className="hidden"
+                  />
+                </label>
+              )}
+            </div>
+            {galleryImages.length > 0 && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                {galleryImages.map((img, idx) => (
+                  <div
+                    key={`gal-${idx}`}
+                    className="relative w-16 h-16 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden p-1"
+                  >
+                    <img
+                      src={img}
+                      alt={`صورة إضافية ${idx + 1}`}
+                      className="w-full h-full object-contain"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setGalleryImages((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      aria-label="حذف الصورة الإضافية"
+                      className="absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white/90 text-[#DC2626] flex items-center justify-center shadow-xs cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -491,11 +837,30 @@ export const AdminProducts: React.FC = () => {
           </label>
         </div>
 
+        {saveFeedback && (
+          <div
+            className={`text-xs font-semibold rounded-lg p-3 border ${
+              saveFeedback.ok
+                ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                : 'bg-red-50 text-[#DC2626] border-red-200'
+            }`}
+          >
+            {saveFeedback.text}
+          </div>
+        )}
+
         <button
           type="submit"
-          className="px-6 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-bold cursor-pointer"
+          disabled={savingProduct || uploadingImage}
+          className="px-6 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-sm font-bold cursor-pointer disabled:cursor-not-allowed"
         >
-          {editingId ? 'حفظ تعديلات المنتج' : 'إضافة المنتج للمعرض'}
+          {savingProduct
+            ? 'جاري حفظ ومزامنة المنتج...'
+            : uploadingImage
+            ? 'جاري معالجة الصورة...'
+            : editingId
+            ? 'حفظ تعديلات المنتج'
+            : 'إضافة المنتج للمعرض'}
         </button>
       </form>
 

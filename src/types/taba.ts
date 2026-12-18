@@ -25,14 +25,16 @@ export interface StaffPermissions {
 
 export interface StaffUser {
   id: string;
-  email?: string;
-  name: string;
   username: string;
+  name: string;
   role: StaffRole;
-  passwordHash?: string;
-  mustChangePassword: boolean;
   isActive: boolean;
   permissions: StaffPermissions;
+  authUid?: string;
+  authEmailAlias?: string;
+  credentialVersion?: number;
+  passwordUpdatedAt?: string;
+  email?: string;
   createdAt: string;
   lastLoginAt?: string;
 }
@@ -51,6 +53,16 @@ export type ProductVisualKind =
   | 'kitchenware'
   | 'personalcare';
 
+export interface ProductColorOption {
+  name: string;
+  hex: string;
+}
+
+export interface ProductSizeOption {
+  label: string;
+  priceDelta?: number;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -68,7 +80,12 @@ export interface Product {
   requestCount: number; // الأكثر طلبًا
   isVisible: boolean;
   visualKind: ProductVisualKind;
-  imageUrl?: string; // Compressed WebP DataURL or asset path
+  unitOrSize?: string;
+  details?: string;
+  colorOptions?: ProductColorOption[];
+  sizeOptions?: ProductSizeOption[];
+  galleryImages?: string[];
+  imageUrl?: string; // Compressed WebP DataURL, Firebase Storage download URL, or asset path
   originalImageUrl?: string; // Optional retained original image when requested
   createdAt: string;
 }
@@ -168,6 +185,18 @@ export interface Order {
   history: OrderHistoryEntry[];
   createdAt: string;
   idempotencyKey?: string;
+  stockDeducted?: boolean;
+  requestCounted?: boolean;
+  trackingKey?: string;
+  actionAuthHash?: string;
+  customerActionCount?: number;
+  lastCustomerActionId?: string;
+}
+
+export interface SavedOrderAccess {
+  orderNumber: string;
+  phone: string;
+  trackingSecret?: string;
 }
 
 export interface ProductReview {
@@ -236,6 +265,9 @@ export type NotificationCategory =
   | 'new_return'
   | 'low_stock'
   | 'expired_offer'
+  | 'new_missing_request'
+  | 'new_site_feedback'
+  | 'new_stock_alert'
   | 'system_backup';
 
 export interface AdminNotification {
@@ -248,6 +280,80 @@ export interface AdminNotification {
   targetSection: string;
   targetEntityId?: string;
   requiredPermissions: (keyof StaffPermissions)[];
+}
+
+export type MissingProductMode = 'order_only' | 'suggest_only' | 'both';
+
+export type MissingProductStatus =
+  | 'جديد'
+  | 'قيد المراجعة'
+  | 'تم التوفير بالمحل'
+  | 'تمت الإضافة للموقع'
+  | 'مرفوض';
+
+export interface MissingProductRequest {
+  id: string;
+  productName: string;
+  normalizedName: string;
+  mode: MissingProductMode;
+  unitOrSize?: string;
+  customerName?: string;
+  customerPhone?: string;
+  notes: string;
+  imageUrl?: string;
+  status: MissingProductStatus;
+  adminReply?: string;
+  linkedProductId?: string;
+  occurrenceCount: number;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StockAlertSubscription {
+  id: string;
+  productId: string;
+  productName: string;
+  customerName: string;
+  customerPhone: string;
+  status: 'pending' | 'notified';
+  createdAt: string;
+  notifiedAt?: string;
+}
+
+export interface SiteExperienceFeedback {
+  id: string;
+  customerName: string;
+  customerPhone?: string;
+  rating: number;
+  easeOfUseRating: number;
+  comment: string;
+  status: 'new' | 'reviewed';
+  adminNote?: string;
+  createdAt: string;
+}
+
+export interface PriceStockLogEntry {
+  id: string;
+  productId: string;
+  productName: string;
+  oldPrice: number;
+  newPrice: number;
+  oldStock: number;
+  newStock: number;
+  oldAvailability: AvailabilityStatus;
+  newAvailability: AvailabilityStatus;
+  changedBy: string;
+  changedAt: string;
+  reason?: string;
+}
+
+export interface OrderStatusAlert {
+  id: string;
+  orderNumber: string;
+  phone: string;
+  oldStatus: OrderStatus;
+  newStatus: OrderStatus;
+  detectedAt: string;
 }
 
 export interface BackupSnapshot {
@@ -306,11 +412,14 @@ export interface SocialLinks {
 
 export type SiteThemePreset = 'royal-blue' | 'deep-navy' | 'ocean-blue' | 'crimson-blue';
 
+export type BannerDisplayMode = 'carousel-only' | 'single-banner' | 'three-blocks';
+
 export interface SiteThemeConfig {
   colorPreset: SiteThemePreset;
   cardRadius: 'soft' | 'rounded' | 'sharp';
   desktopColumns: 3 | 4 | 5;
   headerStyle: 'curved-arch' | 'compact-bar';
+  bannerDisplayMode?: BannerDisplayMode;
   showTopNoticeBar: boolean;
   topNoticeText: string;
   showHeaderSocials: boolean;
@@ -349,6 +458,14 @@ export interface StorefrontCopyConfig {
   orderWhatsappCtaText: string;
 }
 
+export interface BusinessHoursConfig {
+  enabled: boolean;
+  openTime: string;
+  closeTime: string;
+  closedWeekDays: number[];
+  outsideHoursAlertText: string;
+}
+
 export interface StoreSettings {
   isAcceptingOrders: boolean;
   pauseMessage: string;
@@ -362,16 +479,16 @@ export interface StoreSettings {
   autoBackupEnabled: boolean;
   autoBackupIntervalHours: number;
   lastAutoBackupAt?: string;
+  catalogUpdatedAt?: string;
   dailyOrderHours: string;
   holidaysNote: string;
+  businessHours: BusinessHoursConfig;
   whatsappNumber: string;
   storeTagline: string;
   storeLocation: string;
   brandLogoUrl: string;
   aboutUsText: string;
   homeSectionOrder: ('newest' | 'mostRequested' | 'featured')[];
-  isTrialMode: boolean;
-  allowTrialQuickLogin: boolean;
   allowCustomerOrderEdit: boolean;
   allowCustomerOrderCancel: boolean;
   allowProductReviews: boolean;
@@ -384,6 +501,12 @@ export interface StoreSettings {
   copy: StorefrontCopyConfig;
   returnPolicyText: string;
   privacyPolicyText: string;
+}
+
+export interface ProductPriceEntry {
+  id: string;
+  internalPrice: number;
+  updatedAt: string;
 }
 
 export interface FaqItem {

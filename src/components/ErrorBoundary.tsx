@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { recordAppError } from '../utils/errorMonitor';
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -24,6 +25,12 @@ export class ErrorBoundary extends React.Component<
 
   override componentDidCatch(error: Error, info: React.ErrorInfo) {
     console.error('ErrorBoundary caught error:', error, info);
+    recordAppError({
+      source: 'react',
+      code: error.name || 'react_render_error',
+      messageAr: 'تعذر عرض أحد مكونات الواجهة (ErrorBoundary)',
+      details: `${error.message || ''} ${info.componentStack?.slice(0, 180) || ''}`.trim(),
+    });
   }
 
   override render() {

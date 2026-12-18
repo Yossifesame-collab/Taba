@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { ArrowLeft, Award } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { resolveSiteTheme } from '../../utils/themePresets';
+import { BrandLogo } from '../BrandLogo';
 
 export const SPLASH_SEEN_KEY = 'taba_splash_seen_v2';
 
@@ -83,7 +84,7 @@ export const SplashOverlay: React.FC = () => {
             className="w-[320px] h-[320px] rounded-full bg-[#d9273e]/30 absolute -bottom-24 -left-20 pointer-events-none"
           />
 
-          {/* 18-Year Anniversary Kicker */}
+          {/* 19-Year Anniversary Kicker */}
           <motion.div
             initial={{ opacity: 0, y: -16 }}
             animate={{ opacity: 1, y: 0 }}
@@ -91,7 +92,7 @@ export const SplashOverlay: React.FC = () => {
             className="relative z-10 inline-flex items-center gap-2 text-xs sm:text-sm font-bold text-amber-200 tracking-wide"
           >
             <Award className="w-4 h-4 text-amber-300" />
-            <span>18 عامًا من الثقة منذ 2008</span>
+            <span>19 عامًا من الثقة منذ 2008</span>
           </motion.div>
 
           {/* Centered Animated Official Logo */}
@@ -104,18 +105,18 @@ export const SplashOverlay: React.FC = () => {
             <motion.div
               animate={{ y: [0, -6, 0] }}
               transition={{ duration: 3.6, repeat: Infinity, ease: 'easeInOut' }}
-              className="bg-white rounded-[30px] px-8 py-4 shadow-[0_18px_55px_rgba(251,191,36,0.28)] ring-4 ring-amber-300/40"
+              className="bg-white rounded-[30px] px-9 py-5 shadow-[0_18px_55px_rgba(251,191,36,0.28)] ring-4 ring-amber-300/40"
             >
-              <img
-                src={settings.brandLogoUrl || '/assets/aistudio/IMG_0035_58f5bab1.jpeg'}
+              <BrandLogo
+                src={settings.brandLogoUrl}
                 alt="شعار معرض طابا"
-                referrerPolicy="no-referrer"
-                className="h-24 sm:h-32 w-auto object-contain block"
+                priority="high"
+                className="h-28 sm:h-40 w-auto object-contain block"
               />
             </motion.div>
           </motion.div>
 
-          {/* Animated Thank You Headline & 18-Year Message */}
+          {/* Animated Thank You Headline & 19-Year Message */}
           <motion.h1
             initial={{ opacity: 0, y: 20 }}
             animate={{ opacity: 1, y: 0 }}
@@ -132,7 +133,7 @@ export const SplashOverlay: React.FC = () => {
             className="relative z-10 text-base sm:text-xl text-white/95 max-w-lg leading-relaxed"
           >
             {settings.splashSubtitle ||
-              'على مدار 18 عامًا منذ 2008 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.'}
+              'على مدار 19 عامًا منذ 2008 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.'}
           </motion.p>
 
           {/* Animated Primary CTA Button: أكمل التسوق */}

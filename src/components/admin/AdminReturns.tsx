@@ -25,7 +25,11 @@ const RETURN_STATUSES: ReturnRequestStatus[] = [
   'مرفوض',
 ];
 
-export const AdminReturns: React.FC = () => {
+interface AdminReturnsProps {
+  focusedReturnId?: string | null;
+}
+
+export const AdminReturns: React.FC<AdminReturnsProps> = ({ focusedReturnId }) => {
   const {
     returnRequests,
     products,
@@ -39,8 +43,20 @@ export const AdminReturns: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ReturnRequestStatus>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | 'استبدال' | 'استرجاع'>('all');
-  const [selectedId, setSelectedId] = useState<string | null>(returnRequests[0]?.id ?? null);
+  const [selectedId, setSelectedId] = useState<string | null>(
+    focusedReturnId ?? returnRequests[0]?.id ?? null
+  );
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [restockingKey, setRestockingKey] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (focusedReturnId && returnRequests.some((r) => r.id === focusedReturnId)) {
+      setSelectedId(focusedReturnId);
+      setStatusFilter('all');
+      setTypeFilter('all');
+      setSearchQuery('');
+    }
+  }, [focusedReturnId, returnRequests]);
 
   // Manual creation modal/drawer state
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -127,9 +143,16 @@ export const AdminReturns: React.FC = () => {
     updateReturnRequestDetails(req.id, { returnedItems: next });
   };
 
-  const handleRestock = (reqId: string, idx: number) => {
-    const res = restockReturnedItem(reqId, idx);
-    setFeedback(res.message);
+  const handleRestock = async (reqId: string, idx: number) => {
+    const key = `${reqId}:${idx}`;
+    if (restockingKey) return;
+    setRestockingKey(key);
+    try {
+      const res = await restockReturnedItem(reqId, idx);
+      setFeedback(res.message);
+    } finally {
+      setRestockingKey(null);
+    }
   };
 
   const handleCreateManual = (e: React.FormEvent) => {
@@ -583,10 +606,13 @@ export const AdminReturns: React.FC = () => {
                         item.condition === 'سليم بغلافه' && (
                           <button
                             type="button"
-                            onClick={() => handleRestock(activeRequest.id, idx)}
-                            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer"
+                            disabled={restockingKey === `${activeRequest.id}:${idx}`}
+                            onClick={() => void handleRestock(activeRequest.id, idx)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-bold cursor-pointer"
                           >
-                            إرجاع للمخزون (+{item.quantity})
+                            {restockingKey === `${activeRequest.id}:${idx}`
+                              ? 'جاري الإرجاع...'
+                              : `إرجاع للمخزون (+${item.quantity})`}
                           </button>
                         )
                       )}

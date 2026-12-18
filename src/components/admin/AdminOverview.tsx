@@ -13,9 +13,9 @@ import {
 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 
-export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => void }> = ({
-  onNavigateSection,
-}) => {
+export const AdminOverview: React.FC<{
+  onNavigateSection: (section: string, entityId?: string) => void;
+}> = ({ onNavigateSection }) => {
   const {
     orders,
     products,
@@ -25,8 +25,19 @@ export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => v
     staffUsers,
     auditLog,
     settings,
+    currentStaff,
     unreadNotificationsCount,
   } = useTaba();
+
+  const isOwner = currentStaff?.role === 'owner';
+  const perms = currentStaff?.permissions;
+  const canOrders = isOwner || Boolean(perms?.manageOrders || perms?.viewReports || perms?.manageDelivery);
+  const canProducts = isOwner || Boolean(perms?.manageProducts);
+  const canReviews = isOwner || Boolean(perms?.manageReviews);
+  const canReturnsOrComplaints = isOwner || Boolean(perms?.manageOrders || perms?.manageDelivery || perms?.manageReviews);
+  const canStaff = isOwner || Boolean(perms?.manageStaff);
+  const canAudit = isOwner || Boolean(perms?.viewAuditLog);
+  const canBackup = isOwner || Boolean(perms?.manageDelivery || perms?.manageHomepage);
 
   const newOrdersCount = orders.filter((o) => o.status === 'طلب جديد').length;
   const prepOrdersCount = orders.filter(
@@ -89,7 +100,7 @@ export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => v
                 فتح مركز الإشعارات
               </button>
             )}
-            {settings.isMaintenanceMode && (
+            {settings.isMaintenanceMode && canBackup && (
               <button
                 type="button"
                 onClick={() => onNavigateSection('backup')}
@@ -103,59 +114,75 @@ export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => v
       )}
 
       {/* KPI Grid */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <button
-          type="button"
-          onClick={() => onNavigateSection('orders')}
-          className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>طلبات جديدة</span>
-            <ClipboardList className="w-4 h-4 text-[#1D4ED8]" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">{newOrdersCount}</div>
-          <div className="mt-1 text-xs text-slate-500">بانتظار مراجعة الأسعار</div>
-        </button>
+      {(canOrders || canReturnsOrComplaints) && (
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {canOrders && (
+            <>
+              <button
+                type="button"
+                onClick={() => onNavigateSection('orders')}
+                className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-xs text-slate-500">
+                  <span>طلبات جديدة</span>
+                  <ClipboardList className="w-4 h-4 text-[#1D4ED8]" />
+                </div>
+                <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">{newOrdersCount}</div>
+                <div className="mt-1 text-xs text-slate-500">بانتظار مراجعة الأسعار</div>
+              </button>
 
-        <button
-          type="button"
-          onClick={() => onNavigateSection('orders')}
-          className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>قيد التجهيز والتوصيل</span>
-            <Package className="w-4 h-4 text-amber-600" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">{prepOrdersCount}</div>
-          <div className="mt-1 text-xs text-slate-500">طلبات جارية</div>
-        </button>
+              <button
+                type="button"
+                onClick={() => onNavigateSection('orders')}
+                className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-xs text-slate-500">
+                  <span>قيد التجهيز والتوصيل</span>
+                  <Package className="w-4 h-4 text-amber-600" />
+                </div>
+                <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">{prepOrdersCount}</div>
+                <div className="mt-1 text-xs text-slate-500">طلبات جارية</div>
+              </button>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>مكتملة / ملغاة</span>
-            <CheckCircle2 className="w-4 h-4 text-emerald-700" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {completedCount} / {cancelledCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">إجمالي الطلبات: {orders.length}</div>
+              <div className="rounded-xl border border-slate-200 bg-white p-4">
+                <div className="flex items-center justify-between text-xs text-slate-500">
+                  <span>مكتملة / ملغاة</span>
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                </div>
+                <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
+                  {completedCount} / {cancelledCount}
+                </div>
+                <div className="mt-1 text-xs text-slate-500">إجمالي الطلبات: {orders.length}</div>
+              </div>
+            </>
+          )}
+
+          {canReturnsOrComplaints && (
+            <button
+              type="button"
+              onClick={() =>
+                onNavigateSection(
+                  isOwner || perms?.manageOrders || perms?.manageDelivery
+                    ? openReturnsCount > 0
+                      ? 'returns'
+                      : 'delivery'
+                    : 'reviews'
+                )
+              }
+              className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-xs text-slate-500">
+                <span>تقييمات · شكاوى · مرتجعات</span>
+                <RefreshCw className="w-4 h-4 text-[#DC2626]" />
+              </div>
+              <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
+                {pendingReviewsCount} / {openComplaintsCount} / {openReturnsCount}
+              </div>
+              <div className="mt-1 text-xs text-slate-500">بانتظار المتابعة</div>
+            </button>
+          )}
         </div>
-
-        <button
-          type="button"
-          onClick={() => onNavigateSection(openReturnsCount > 0 ? 'returns' : 'delivery')}
-          className="text-right rounded-xl border border-slate-200 bg-white p-4 hover:border-[#1D4ED8] transition-colors cursor-pointer"
-        >
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <span>تقييمات · شكاوى · مرتجعات</span>
-            <RefreshCw className="w-4 h-4 text-[#DC2626]" />
-          </div>
-          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {pendingReviewsCount} / {openComplaintsCount} / {openReturnsCount}
-          </div>
-          <div className="mt-1 text-xs text-slate-500">بانتظار المتابعة</div>
-        </button>
-      </div>
+      )}
 
       {/* Stock Alerts & Top Products */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -165,13 +192,15 @@ export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => v
               <AlertTriangle className="w-4 h-4 text-[#DC2626]" />
               <span>تنبيهات المخزون المنخفض ({lowStockProducts.length})</span>
             </h3>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('products')}
-              className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
-            >
-              إدارة المخزون
-            </button>
+            {canProducts && (
+              <button
+                type="button"
+                onClick={() => onNavigateSection('products')}
+                className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
+              >
+                إدارة المخزون
+              </button>
+            )}
           </div>
           {lowStockProducts.length === 0 ? (
             <p className="text-xs text-slate-500">جميع المنتجات متوفرة بكميات آمنة.</p>
@@ -213,70 +242,78 @@ export const AdminOverview: React.FC<{ onNavigateSection: (section: string) => v
       </div>
 
       {/* Staff Performance & Recent System Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <Users className="w-4 h-4 text-[#1D4ED8]" />
-              <span>أداء وحالة حسابات الفريق ({staffUsers.length})</span>
-            </h3>
-            <button
-              type="button"
-              onClick={() => onNavigateSection('reviews')}
-              className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
-            >
-              تقييمات ({pendingReviewsCount})
-            </button>
-          </div>
-          <div className="divide-y divide-slate-100">
-            {staffPerformance.map(({ user, ordersTouched, actionsCount }) => (
-              <div key={user.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div>
-                  <span className="font-semibold text-slate-900">{user.name}</span>
-                  <span className="text-slate-500 mx-1.5">·</span>
-                  <span className="text-slate-500">
-                    {user.role === 'owner' ? 'مالك' : user.role === 'manager' ? 'مدير' : 'موظف'}
-                  </span>
-                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                    طلبات تمت معالجتها: {ordersTouched} · حركات مسجلة: {actionsCount}
+      {(canStaff || canAudit) && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {canStaff && (
+            <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <Users className="w-4 h-4 text-[#1D4ED8]" />
+                  <span>أداء وحالة حسابات الفريق ({staffUsers.length})</span>
+                </h3>
+                {canReviews && (
+                  <button
+                    type="button"
+                    onClick={() => onNavigateSection('reviews')}
+                    className="text-xs font-semibold text-[#1D4ED8] hover:underline cursor-pointer"
+                  >
+                    تقييمات ({pendingReviewsCount})
+                  </button>
+                )}
+              </div>
+              <div className="divide-y divide-slate-100">
+                {staffPerformance.map(({ user, ordersTouched, actionsCount }) => (
+                  <div key={user.id} className="py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-semibold text-slate-900">{user.name}</span>
+                      <span className="text-slate-500 mx-1.5">·</span>
+                      <span className="text-slate-500">
+                        {user.role === 'owner' ? 'مالك' : user.role === 'manager' ? 'مدير' : 'موظف'}
+                      </span>
+                      <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        طلبات تمت معالجتها: {ordersTouched} · حركات مسجلة: {actionsCount}
+                      </div>
+                    </div>
+                    <span className={user.isActive ? 'text-emerald-700 font-semibold' : 'text-[#DC2626]'}>
+                      {user.isActive ? 'نشط' : 'موقوف'}
+                    </span>
                   </div>
-                </div>
-                <span className={user.isActive ? 'text-emerald-700 font-semibold' : 'text-[#DC2626]'}>
-                  {user.isActive ? 'نشط' : 'موقوف'}
-                </span>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
+            </div>
+          )}
 
-        <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-              <MessageSquare className="w-4 h-4 text-slate-600" />
-              <span>أحدث الحركات في النظام</span>
-            </h3>
-            <Star className="w-4 h-4 text-amber-500" />
-          </div>
-          <div className="divide-y divide-slate-100">
-            {auditLog.slice(0, 5).map((entry) => (
-              <div key={entry.id} className="py-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-900">
-                    {entry.actorName} — {entry.action}
-                  </span>
-                  <span className="text-slate-400 tabular-nums shrink-0">
-                    {new Date(entry.timestamp).toLocaleTimeString('ar-EG', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
-                  </span>
-                </div>
-                <div className="text-slate-500 mt-0.5 truncate">{entry.details}</div>
+          {canAudit && (
+            <div className="lg:col-span-6 rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-slate-600" />
+                  <span>أحدث الحركات في النظام</span>
+                </h3>
+                <Star className="w-4 h-4 text-amber-500" />
               </div>
-            ))}
-          </div>
+              <div className="divide-y divide-slate-100">
+                {auditLog.slice(0, 5).map((entry) => (
+                  <div key={entry.id} className="py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900">
+                        {entry.actorName} — {entry.action}
+                      </span>
+                      <span className="text-slate-400 tabular-nums shrink-0">
+                        {new Date(entry.timestamp).toLocaleTimeString('ar-EG', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                    </div>
+                    <div className="text-slate-500 mt-0.5 truncate">{entry.details}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
-      </div>
+      )}
     </div>
   );
 };

@@ -13,7 +13,11 @@ const ALL_STATUSES: OrderStatus[] = [
   'ملغي',
 ];
 
-export const AdminOrders: React.FC = () => {
+interface AdminOrdersProps {
+  focusedOrderId?: string | null;
+}
+
+export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
   const {
     orders,
     products,
@@ -33,7 +37,18 @@ export const AdminOrders: React.FC = () => {
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | OrderStatus>('all');
-  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(orders[0]?.id ?? null);
+  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(
+    focusedOrderId ?? orders[0]?.id ?? null
+  );
+  const [saving, setSaving] = useState(false);
+
+  React.useEffect(() => {
+    if (focusedOrderId && orders.some((o) => o.id === focusedOrderId)) {
+      setSelectedOrderId(focusedOrderId);
+      setStatusFilter('all');
+      setQuery('');
+    }
+  }, [focusedOrderId, orders]);
 
   const filteredOrders = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -63,21 +78,52 @@ export const AdminOrders: React.FC = () => {
   const [subTargetProductId, setSubTargetProductId] = useState('');
   const [subProductId, setSubProductId] = useState('');
   const [subNote, setSubNote] = useState('');
-  const [itemsFeedback, setItemsFeedback] = useState<string | null>(null);
+  const [itemsFeedback, setItemsFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [statusFeedback, setStatusFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  const productsRef = React.useRef(products);
+  productsRef.current = products;
+  const lastOrderIdRef = React.useRef<string | null>(null);
+
+  const activeOrderSignature = activeOrder
+    ? `${activeOrder.id}:${activeOrder.status}:${activeOrder.history.length}:${activeOrder.items.length}:${activeOrder.deliveryFee}:${activeOrder.reviewedDiscount}:${activeOrder.customerApprovedTotal}:${activeOrder.priceReviewedByStaff}`
+    : '';
 
   React.useEffect(() => {
-    if (activeOrder) {
-      setNextStatus(activeOrder.status);
-      setDiscountInput(activeOrder.reviewedDiscount || 0);
-      setDeliveryFeeInput(activeOrder.deliveryFee || 0);
-      setCustomerApprovedInput(activeOrder.customerApprovedTotal);
-      setEditableItems(activeOrder.items.map((it) => ({ ...it })));
-      setCancelReasonInput(activeOrder.cancellationReason || '');
-      setSubTargetProductId(activeOrder.items[0]?.productId ?? '');
-      setSubProductId(products.find((p) => p.availability === 'متوفر')?.id ?? '');
+    if (!activeOrder) return;
+    const isOrderSwitch = lastOrderIdRef.current !== activeOrder.id;
+    lastOrderIdRef.current = activeOrder.id;
+
+    const currentProducts = productsRef.current;
+    setNextStatus(activeOrder.status);
+    setDiscountInput(activeOrder.reviewedDiscount || 0);
+    setDeliveryFeeInput(activeOrder.deliveryFee || 0);
+    setCustomerApprovedInput(activeOrder.customerApprovedTotal);
+    setEditableItems(
+      activeOrder.items.map((it) => {
+        const catalogProd = currentProducts.find((p) => p.id === it.productId);
+        const resolvedPrice =
+          !activeOrder.priceReviewedByStaff && it.internalUnitPrice <= 0
+            ? catalogProd?.internalPrice ?? 0
+            : it.internalUnitPrice;
+        return { ...it, internalUnitPrice: resolvedPrice };
+      })
+    );
+    setCancelReasonInput(activeOrder.cancellationReason || '');
+    setSubTargetProductId(activeOrder.items[0]?.productId ?? '');
+    setSubProductId(currentProducts.find((p) => p.availability === 'متوفر')?.id ?? '');
+    if (isOrderSwitch) {
+      setNoteInput('');
       setItemsFeedback(null);
+      setStatusFeedback(null);
     }
-  }, [activeOrder?.id, activeOrder?.items.length, products]);
+  }, [activeOrder?.id, activeOrderSignature]);
 
   const calcInternalSubtotal = (items: OrderItem[]) =>
     items.reduce((sum, item) => sum + item.internalUnitPrice * item.quantity, 0);
@@ -86,17 +132,27 @@ export const AdminOrders: React.FC = () => {
     ? coupons.find((c) => c.code.toUpperCase() === activeOrder.couponCode?.toUpperCase())
     : undefined;
 
-  const handleSaveItemsAndFee = () => {
-    if (!activeOrder) return;
+  const handleSaveItemsAndFee = async () => {
+    if (!activeOrder || saving) return;
     if (editableItems.length === 0) {
-      setItemsFeedback('يجب بقاء صنف واحد على الأقل في الطلب');
+      setItemsFeedback({ type: 'error', text: 'يجب بقاء صنف واحد على الأقل في الطلب' });
       return;
     }
-    updateOrderItemsAndFeeByStaff(activeOrder.id, {
-      items: editableItems,
-      deliveryFee: deliveryFeeInput,
-    });
-    setItemsFeedback('تم تحديث كميات وأسعار البنود ورسوم التوصيل بنجاح');
+    setSaving(true);
+    setItemsFeedback(null);
+    try {
+      const res = await updateOrderItemsAndFeeByStaff(activeOrder.id, {
+        items: editableItems,
+        deliveryFee: deliveryFeeInput,
+      });
+      setItemsFeedback(
+        res.ok
+          ? { type: 'success', text: 'تم تحديث كميات وأسعار البنود ورسوم التوصيل بنجاح' }
+          : { type: 'error', text: res.error ?? 'تعذر حفظ تعديل البنود والتوصيل' }
+      );
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleApplyCouponCalc = () => {
@@ -109,30 +165,47 @@ export const AdminOrders: React.FC = () => {
     setDiscountInput(Math.min(sub, val));
   };
 
-  const handleSaveOrderUpdate = (e: React.FormEvent) => {
+  const handleSaveOrderUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!activeOrder) return;
-    if (nextStatus === 'ملغي' && !currentStaff?.permissions.cancelOrders) return;
+    if (!activeOrder || saving) return;
+    const isOwner = currentStaff?.role === 'owner';
+    if (nextStatus === 'ملغي' && !isOwner && !currentStaff?.permissions.cancelOrders) {
+      setStatusFeedback({ type: 'error', text: 'ليس لديك صلاحية إلغاء الطلبات' });
+      return;
+    }
 
     const internalSub = calcInternalSubtotal(editableItems);
     const totalAfterDiscount = Math.max(0, internalSub - discountInput + deliveryFeeInput);
 
-    // Save item/fee changes if modified before status update
-    updateOrderItemsAndFeeByStaff(activeOrder.id, {
-      items: editableItems,
-      deliveryFee: deliveryFeeInput,
-    });
-
-    updateOrderByStaff(activeOrder.id, {
-      newStatus: nextStatus,
-      notes: noteInput || `تحديث الحالة إلى ${nextStatus}`,
-      reviewedDiscount: discountInput,
-      reviewedTotal: totalAfterDiscount,
-      priceReviewedByStaff: true,
-      customerApprovedTotal: customerApprovedInput,
-      cancellationReason: nextStatus === 'ملغي' ? cancelReasonInput : undefined,
-    });
-    setNoteInput('');
+    setSaving(true);
+    setStatusFeedback(null);
+    try {
+      const res = await updateOrderByStaff(activeOrder.id, {
+        newStatus: nextStatus,
+        notes: noteInput || `تحديث الحالة إلى ${nextStatus}`,
+        reviewedDiscount: discountInput,
+        reviewedTotal: totalAfterDiscount,
+        priceReviewedByStaff: true,
+        customerApprovedTotal: customerApprovedInput,
+        cancellationReason: nextStatus === 'ملغي' ? cancelReasonInput : undefined,
+        items: editableItems,
+        deliveryFee: deliveryFeeInput,
+      });
+      if (res.ok) {
+        setNoteInput('');
+        setStatusFeedback({
+          type: 'success',
+          text: `تم حفظ تحديث الطلب (${nextStatus}) والمخزون بنجاح`,
+        });
+      } else {
+        setStatusFeedback({
+          type: 'error',
+          text: res.error ?? 'تعذر حفظ تحديث الطلب',
+        });
+      }
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleProposeSubstitute = (e: React.FormEvent) => {
@@ -347,16 +420,23 @@ export const AdminOrders: React.FC = () => {
                 </div>
                 <button
                   type="button"
-                  onClick={handleSaveItemsAndFee}
-                  className="px-3 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer no-print"
+                  disabled={saving}
+                  onClick={() => void handleSaveItemsAndFee()}
+                  className="px-3 py-1 rounded-lg bg-slate-900 disabled:opacity-60 text-white text-[11px] font-semibold cursor-pointer no-print"
                 >
-                  حفظ تعديل البنود والتوصيل
+                  {saving ? 'جاري الحفظ...' : 'حفظ تعديل البنود والتوصيل'}
                 </button>
               </div>
 
               {itemsFeedback && (
-                <div className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg p-2">
-                  {itemsFeedback}
+                <div
+                  className={`text-xs font-medium rounded-lg p-2 border ${
+                    itemsFeedback.type === 'error'
+                      ? 'text-[#DC2626] bg-red-50 border-red-200'
+                      : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  {itemsFeedback.text}
                 </div>
               )}
 
@@ -512,18 +592,16 @@ export const AdminOrders: React.FC = () => {
                     onChange={(e) => setNextStatus(e.target.value as OrderStatus)}
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
                   >
-                    {ALL_STATUSES.map((st) => (
-                      <option
-                        key={st}
-                        value={st}
-                        disabled={st === 'ملغي' && !currentStaff?.permissions.cancelOrders}
-                      >
-                        {st}
-                        {st === 'ملغي' && !currentStaff?.permissions.cancelOrders
-                          ? ' (يتطلب صلاحية الإلغاء)'
-                          : ''}
-                      </option>
-                    ))}
+                    {ALL_STATUSES.map((st) => {
+                      const canCancel =
+                        currentStaff?.role === 'owner' || currentStaff?.permissions.cancelOrders;
+                      return (
+                        <option key={st} value={st} disabled={st === 'ملغي' && !canCancel}>
+                          {st}
+                          {st === 'ملغي' && !canCancel ? ' (يتطلب صلاحية الإلغاء)' : ''}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
 
@@ -579,11 +657,24 @@ export const AdminOrders: React.FC = () => {
                 />
               </div>
 
+              {statusFeedback && (
+                <div
+                  className={`text-xs font-medium rounded-lg p-2.5 border ${
+                    statusFeedback.type === 'error'
+                      ? 'text-[#DC2626] bg-red-50 border-red-200'
+                      : 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                  }`}
+                >
+                  {statusFeedback.text}
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="px-5 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-bold cursor-pointer"
+                disabled={saving}
+                className="px-5 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-xs sm:text-sm font-bold cursor-pointer"
               >
-                حفظ تحديث الطلب والأسعار
+                {saving ? 'جاري حفظ التحديث...' : 'حفظ تحديث الطلب والأسعار'}
               </button>
             </form>
 

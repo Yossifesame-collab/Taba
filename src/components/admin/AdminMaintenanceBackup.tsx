@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   CheckCircle2,
   Clock,
@@ -15,6 +16,13 @@ import {
 } from 'lucide-react';
 import { BackupRestoreScope, useTaba } from '../../context/TabaContext';
 import { BackupVerificationReport } from '../../types/taba';
+import {
+  AppErrorRecord,
+  clearAppErrorLogs,
+  exportAppErrorLogsJson,
+  getAppErrorLogs,
+  subscribeErrorLogs,
+} from '../../utils/errorMonitor';
 
 export const AdminMaintenanceBackup: React.FC = () => {
   const {
@@ -38,6 +46,29 @@ export const AdminMaintenanceBackup: React.FC = () => {
     report: BackupVerificationReport;
   } | null>(null);
   const [actionMessage, setActionMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [errorLogs, setErrorLogs] = useState<AppErrorRecord[]>(() => getAppErrorLogs());
+
+  useEffect(() => {
+    setErrorLogs(getAppErrorLogs());
+    return subscribeErrorLogs((nextLogs) => {
+      setErrorLogs(nextLogs);
+    });
+  }, []);
+
+  const handleDownloadErrorLogs = () => {
+    const json = exportAppErrorLogsJson();
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `taba-error-log-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    setActionMessage({ ok: true, text: 'تم تصدير سجل الأخطاء التشخيصي بنجاح.' });
+  };
 
   const handleDownloadJsonFile = (jsonText?: string, prefix = 'taba-backup') => {
     const content = jsonText ?? exportJsonBackup();
@@ -53,13 +84,25 @@ export const AdminMaintenanceBackup: React.FC = () => {
     setActionMessage({ ok: true, text: 'تم تصدير وتحميل ملف النسخة الاحتياطية بنجاح.' });
   };
 
-  const handleSaveManualSnapshot = () => {
-    const snap = createBackupSnapshot(snapshotLabel || undefined, 'manual');
-    setSnapshotLabel('');
-    setActionMessage({
-      ok: true,
-      text: `تم حفظ نسخة احتياطية فورية (${snap.label}) ويمكنك اختبار استرجاعها أو تنزيلها.`,
-    });
+  const handleSaveManualSnapshot = async () => {
+    setBusy(true);
+    try {
+      const res = await createBackupSnapshot(snapshotLabel || undefined, 'manual');
+      if (!res.ok || !res.snapshot) {
+        setActionMessage({
+          ok: false,
+          text: res.error ?? 'تعذر حفظ النسخة الاحتياطية على السحابة.',
+        });
+        return;
+      }
+      setSnapshotLabel('');
+      setActionMessage({
+        ok: true,
+        text: `تم حفظ نسخة احتياطية فورية (${res.snapshot.label}) ويمكنك اختبار استرجاعها أو تنزيلها.`,
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleTestSnapshot = (label: string, jsonText: string) => {
@@ -93,33 +136,43 @@ export const AdminMaintenanceBackup: React.FC = () => {
     reader.readAsText(file);
   };
 
-  const handleRestoreSnapshot = (snapId: string, label: string) => {
-    const res = restoreFromSnapshot(snapId, restoreScope);
-    setActionMessage({
-      ok: res.ok,
-      text: res.ok
-        ? `تمت استعادة البيانات (${
-            restoreScope === 'all'
-              ? 'الكاملة'
-              : restoreScope === 'products'
-              ? 'المنتجات والأقسام'
-              : restoreScope === 'orders'
-              ? 'الطلبات والمرتجعات'
-              : 'الإعدادات'
-          }) من النسخة «${label}» بنجاح.`
-        : res.error ?? 'تعذرت الاستعادة',
-    });
+  const handleRestoreSnapshot = async (snapId: string, label: string) => {
+    setBusy(true);
+    try {
+      const res = await restoreFromSnapshot(snapId, restoreScope);
+      setActionMessage({
+        ok: res.ok,
+        text: res.ok
+          ? `تمت استعادة البيانات (${
+              restoreScope === 'all'
+                ? 'الكاملة'
+                : restoreScope === 'products'
+                ? 'المنتجات والأقسام'
+                : restoreScope === 'orders'
+                ? 'الطلبات والمرتجعات'
+                : 'الإعدادات'
+            }) من النسخة «${label}» بنجاح.`
+          : res.error ?? 'تعذرت الاستعادة',
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
-  const handleRestoreUploaded = () => {
+  const handleRestoreUploaded = async () => {
     if (!uploadedFileText) return;
-    const res = importJsonBackup(uploadedFileText, restoreScope);
-    setActionMessage({
-      ok: res.ok,
-      text: res.ok
-        ? `تمت استعادة البيانات من الملف «${uploadedFileName}» بنجاح.`
-        : res.error ?? 'تعذرت الاستعادة',
-    });
+    setBusy(true);
+    try {
+      const res = await importJsonBackup(uploadedFileText, restoreScope);
+      setActionMessage({
+        ok: res.ok,
+        text: res.ok
+          ? `تمت استعادة البيانات من الملف «${uploadedFileName}» بنجاح.`
+          : res.error ?? 'تعذرت الاستعادة',
+      });
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -327,10 +380,11 @@ export const AdminMaintenanceBackup: React.FC = () => {
               />
               <button
                 type="button"
-                onClick={handleSaveManualSnapshot}
-                className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold cursor-pointer"
+                disabled={busy}
+                onClick={() => void handleSaveManualSnapshot()}
+                className="px-3.5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
               >
-                حفظ نسخة بالنظام
+                {busy ? 'جاري التنفيذ...' : 'حفظ نسخة بالنظام'}
               </button>
               <button
                 type="button"
@@ -341,15 +395,26 @@ export const AdminMaintenanceBackup: React.FC = () => {
                 <span>تصدير JSON</span>
               </button>
             </div>
-            {settings.lastAutoBackupAt && (
-              <div className="text-[11px] text-slate-500 flex items-center gap-1.5 tabular-nums">
-                <Clock className="w-3.5 h-3.5 text-slate-400" />
-                <span>
-                  آخر نسخة دورية تلقائية:{' '}
-                  {new Date(settings.lastAutoBackupAt).toLocaleString('ar-EG')}
-                </span>
-              </div>
-            )}
+            {(() => {
+              let localAutoTs: string | undefined;
+              try {
+                localAutoTs = localStorage.getItem('taba_last_auto_backup_at_v1') || undefined;
+              } catch {
+                localAutoTs = undefined;
+              }
+              const latestAutoSnapTs = backupSnapshots.find((s) => s.kind === 'auto')?.createdAt;
+              const resolvedLastAutoAt = settings.lastAutoBackupAt || latestAutoSnapTs || localAutoTs;
+              if (!resolvedLastAutoAt) return null;
+              return (
+                <div className="text-[11px] text-slate-500 flex items-center gap-1.5 tabular-nums">
+                  <Clock className="w-3.5 h-3.5 text-slate-400" />
+                  <span>
+                    آخر نسخة دورية تلقائية:{' '}
+                    {new Date(resolvedLastAutoAt).toLocaleString('ar-EG')}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3">
@@ -371,11 +436,12 @@ export const AdminMaintenanceBackup: React.FC = () => {
               {uploadedFileText && (
                 <button
                   type="button"
-                  onClick={handleRestoreUploaded}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
+                  disabled={busy}
+                  onClick={() => void handleRestoreUploaded()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>تنفيذ الاستعادة من الملف</span>
+                  <span>{busy ? 'جاري الاستعادة...' : 'تنفيذ الاستعادة من الملف'}</span>
                 </button>
               )}
             </div>
@@ -498,8 +564,9 @@ export const AdminMaintenanceBackup: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleRestoreSnapshot(snap.id, snap.label)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold cursor-pointer"
+                      disabled={busy}
+                      onClick={() => void handleRestoreSnapshot(snap.id, snap.label)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-bold cursor-pointer"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                       <span>استعادة</span>
@@ -528,6 +595,103 @@ export const AdminMaintenanceBackup: React.FC = () => {
             </div>
           )}
         </div>
+      </div>
+
+      {/* 3. Runtime Error Monitor & Diagnostics Log (Admin-Only) */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+              <Activity className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm sm:text-base font-bold text-slate-900">
+                أداة مراقبة الأخطاء وسجل التشخيص الفني ({errorLogs.length})
+              </h3>
+              <p className="text-xs text-slate-500 mt-0.5">
+                تسجيل تلقائي لأي أعطال اتصال أو أخطاء واجهة أو قواعد أمان أو رفع صور على هذا الجهاز (لا يظهر للعملاء).
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setErrorLogs(getAppErrorLogs())}
+              className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+            >
+              تحديث السجل
+            </button>
+            <button
+              type="button"
+              disabled={errorLogs.length === 0}
+              onClick={handleDownloadErrorLogs}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-bold text-slate-800 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              <span>تصدير التقرير JSON</span>
+            </button>
+            <button
+              type="button"
+              disabled={errorLogs.length === 0}
+              onClick={() => {
+                clearAppErrorLogs();
+                setErrorLogs([]);
+                setActionMessage({ ok: true, text: 'تم مسح سجل الأخطاء التشخيصي على هذا المتصفح.' });
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 disabled:opacity-50 text-xs font-bold text-[#DC2626] cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>مسح السجل</span>
+            </button>
+          </div>
+        </div>
+
+        {errorLogs.length === 0 ? (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-900 flex items-center gap-2 font-semibold">
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span>لم يتم تسجيل أي أخطاء تشغيل أو اتصال على هذا المتصفح حتى الآن.</span>
+          </div>
+        ) : (
+          <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-80 overflow-y-auto">
+            {errorLogs.map((entry) => (
+              <div key={entry.id} className="p-3.5 space-y-1 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-bold text-[10px]">
+                      {entry.source}
+                    </span>
+                    {entry.code && (
+                      <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 font-mono text-[10px]">
+                        {entry.code}
+                      </span>
+                    )}
+                    <span className="px-2 py-0.5 rounded bg-blue-50 text-[#0b347e] font-bold text-[10px]">
+                      {entry.view === 'admin' ? 'لوحة الإدارة' : 'واجهة المتجر'}
+                    </span>
+                    {entry.occurrences > 1 && (
+                      <span className="px-2 py-0.5 rounded bg-red-50 text-[#DC2626] font-bold text-[10px] tabular-nums">
+                        تكرر {entry.occurrences}×
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 tabular-nums">
+                    {new Date(entry.timestamp).toLocaleString('ar-EG')}
+                  </span>
+                </div>
+                <div className="font-bold text-slate-900">{entry.messageAr}</div>
+                {entry.details && (
+                  <div
+                    dir="ltr"
+                    className="text-[11px] font-mono text-slate-600 bg-slate-50 rounded-lg px-2.5 py-1.5 break-all"
+                  >
+                    {entry.details}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

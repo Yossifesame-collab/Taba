@@ -78,7 +78,7 @@ export const AdminReviews: React.FC = () => {
 };
 
 export const AdminReports: React.FC = () => {
-  const { orders, products, staffUsers, auditLog } = useTaba();
+  const { orders, products, staffUsers, auditLog, priceStockLogs } = useTaba();
   const [period, setPeriod] = useState<'all' | 'daily' | 'monthly'>('all');
 
   const filteredOrders = useMemo(() => {
@@ -100,6 +100,22 @@ export const AdminReports: React.FC = () => {
   const completed = filteredOrders.filter((o) => o.status === 'تم التسليم');
   const cancelled = filteredOrders.filter((o) => o.status === 'ملغي');
 
+  // Estimated revenue for non-cancelled orders in filtered period
+  const estimatedRevenue = useMemo(() => {
+    return filteredOrders
+      .filter((o) => o.status !== 'ملغي')
+      .reduce((sum, ord) => {
+        if (typeof ord.reviewedTotal === 'number') {
+          return sum + ord.reviewedTotal;
+        }
+        const itemsSum = ord.items.reduce(
+          (s, it) => s + (it.internalUnitPrice ?? 0) * it.quantity,
+          0
+        );
+        return sum + Math.max(0, itemsSum - (ord.reviewedDiscount ?? 0)) + (ord.deliveryFee ?? 0);
+      }, 0);
+  }, [filteredOrders]);
+
   // Top zones computed directly from filtered orders
   const zoneCounts = filteredOrders.reduce<Record<string, number>>((acc, ord) => {
     acc[ord.zoneName] = (acc[ord.zoneName] ?? 0) + 1;
@@ -108,6 +124,9 @@ export const AdminReports: React.FC = () => {
   const topZones = Object.entries(zoneCounts).sort((a, b) => b[1] - a[1]);
 
   const topProducts = [...products].sort((a, b) => b.requestCount - a.requestCount).slice(0, 6);
+  const leastRequestedProducts = [...products]
+    .sort((a, b) => a.requestCount - b.requestCount)
+    .slice(0, 6);
 
   const staffStats = staffUsers.map((u) => {
     const handled = filteredOrders.filter((o) =>
@@ -158,17 +177,43 @@ export const AdminReports: React.FC = () => {
     );
   };
 
+  const handleExportPriceLogs = () => {
+    const headers = [
+      'التاريخ',
+      'المنتج',
+      'المسؤول',
+      'السعر (من ← إلى)',
+      'المخزون (من ← إلى)',
+      'التوفر (من ← إلى)',
+      'ملاحظة',
+    ];
+    const rows = priceStockLogs.map((log) => [
+      new Date(log.changedAt).toLocaleString('ar-EG'),
+      log.productName,
+      log.changedBy,
+      `${log.oldPrice} ← ${log.newPrice}`,
+      `${log.oldStock} ← ${log.newStock}`,
+      `${log.oldAvailability} ← ${log.newAvailability}`,
+      log.reason ?? '',
+    ]);
+    exportCsvForExcel(
+      `taba-price-stock-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+      headers,
+      rows
+    );
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">التقارير الفعلية وتصدير Excel</h2>
+          <h2 className="text-xl font-bold text-slate-900">التقارير الفعلية وتصدير Excel و PDF</h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            جميع الإحصائيات مستخرجة مباشرة من الطلبات والمنتجات وأداء الموظفين المسجل في النظام.
+            جميع الإحصائيات مستخرجة مباشرة من الطلبات والمنتجات وسجل الأسعار والمخزون.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 no-print">
           <div className="inline-flex rounded-lg border border-slate-200 bg-white p-1 text-xs font-semibold">
             {[
               { id: 'all' as const, label: 'الإجمالي' },
@@ -196,12 +241,22 @@ export const AdminReports: React.FC = () => {
             <Download className="w-4 h-4" />
             <span>تصدير Excel (CSV)</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+          >
+            <span>طباعة / حفظ PDF</span>
+          </button>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white p-4">
-          <div className="text-xs text-slate-500">إجمالي الطلبات ({period === 'daily' ? 'اليوم' : period === 'monthly' ? 'هذا الشهر' : 'الكل'})</div>
+          <div className="text-xs text-slate-500">
+            إجمالي الطلبات ({period === 'daily' ? 'اليوم' : period === 'monthly' ? 'هذا الشهر' : 'الكل'})
+          </div>
           <div className="mt-1 text-2xl font-bold text-slate-900 tabular-nums">{filteredOrders.length}</div>
         </div>
         <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -216,9 +271,15 @@ export const AdminReports: React.FC = () => {
             {cancelled.length}
           </div>
         </div>
+        <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-4">
+          <div className="text-xs text-[#0b347e] font-semibold">الإيرادات التقديرية (غير الملغاة)</div>
+          <div className="mt-1 text-2xl font-extrabold text-[#1D4ED8] tabular-nums">
+            {estimatedRevenue.toLocaleString('ar-EG')} ج.م
+          </div>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
           <h3 className="text-sm font-bold text-slate-900">المناطق الأكثر طلبًا</h3>
           {topZones.length === 0 ? (
@@ -241,13 +302,100 @@ export const AdminReports: React.FC = () => {
             {topProducts.map((p) => (
               <div key={p.id} className="py-2.5 flex items-center justify-between text-xs sm:text-sm gap-3">
                 <span className="font-medium text-slate-800 truncate">{p.name}</span>
-                <span className="font-bold tabular-nums text-slate-900 shrink-0">
+                <span className="font-bold tabular-nums text-emerald-700 shrink-0">
                   {p.requestCount} مرة
                 </span>
               </div>
             ))}
           </div>
         </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+          <h3 className="text-sm font-bold text-slate-900">المنتجات الأقل طلبًا</h3>
+          <div className="divide-y divide-slate-100">
+            {leastRequestedProducts.map((p) => (
+              <div key={p.id} className="py-2.5 flex items-center justify-between text-xs sm:text-sm gap-3">
+                <span className="font-medium text-slate-800 truncate">{p.name}</span>
+                <span className="font-bold tabular-nums text-slate-500 shrink-0">
+                  {p.requestCount} مرة
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Price & Stock Changes Log */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-bold text-slate-900">
+            سجل تغييرات الأسعار والمخزون والتوفر ({priceStockLogs.length})
+          </h3>
+          {priceStockLogs.length > 0 && (
+            <button
+              type="button"
+              onClick={handleExportPriceLogs}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer no-print"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>تصدير سجل الأسعار والمخزون CSV</span>
+            </button>
+          )}
+        </div>
+        {priceStockLogs.length === 0 ? (
+          <p className="text-xs text-slate-500">لم تُسجّل تغييرات في الأسعار أو المخزون بعد.</p>
+        ) : (
+          <div className="overflow-x-auto max-h-72 overflow-y-auto">
+            <table className="w-full text-xs sm:text-sm text-right">
+              <thead className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                <tr>
+                  <th className="p-2.5 font-semibold">المنتج</th>
+                  <th className="p-2.5 font-semibold">السعر الداخلي</th>
+                  <th className="p-2.5 font-semibold">المخزون</th>
+                  <th className="p-2.5 font-semibold">التوفر</th>
+                  <th className="p-2.5 font-semibold">بواسطة</th>
+                  <th className="p-2.5 font-semibold">الوقت</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {priceStockLogs.slice(0, 40).map((log) => (
+                  <tr key={log.id}>
+                    <td className="p-2.5 font-semibold text-slate-900">{log.productName}</td>
+                    <td className="p-2.5 text-slate-700 tabular-nums">
+                      {log.oldPrice !== log.newPrice ? (
+                        <span>
+                          <span className="text-slate-400 line-through">{log.oldPrice}</span>{' '}
+                          <strong className="text-[#1D4ED8]">← {log.newPrice} ج.م</strong>
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">{log.newPrice} ج.م</span>
+                      )}
+                    </td>
+                    <td className="p-2.5 text-slate-700 tabular-nums">
+                      {log.oldStock !== log.newStock ? (
+                        <span>
+                          <span className="text-slate-400">{log.oldStock}</span>{' '}
+                          <strong className="text-[#1D4ED8]">← {log.newStock}</strong>
+                        </span>
+                      ) : (
+                        <span className="text-slate-500">{log.newStock}</span>
+                      )}
+                    </td>
+                    <td className="p-2.5 text-slate-700">
+                      {log.oldAvailability !== log.newAvailability
+                        ? `${log.oldAvailability} ← ${log.newAvailability}`
+                        : log.newAvailability}
+                    </td>
+                    <td className="p-2.5 text-slate-700">{log.changedBy}</td>
+                    <td className="p-2.5 text-slate-400 tabular-nums">
+                      {new Date(log.changedAt).toLocaleString('ar-EG')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Staff Performance Report Table */}

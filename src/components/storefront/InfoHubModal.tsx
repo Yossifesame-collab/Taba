@@ -18,9 +18,13 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { BrandLogo } from '../BrandLogo';
 import { useTaba } from '../../context/TabaContext';
 import { ReturnedItemCondition, ReturnedProductEntry, ReturnRequest } from '../../types/taba';
-import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
+import {
+  buildGeneralWhatsAppUrl,
+  getStoreBusinessHoursStatus,
+} from '../../utils/whatsapp';
 
 export type InfoHubTab = 'about' | 'faq' | 'returns' | 'privacy' | 'complaints';
 
@@ -76,12 +80,14 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
   const [trackPhone, setTrackPhone] = useState(prefillPhone);
   const [trackSearched, setTrackSearched] = useState(false);
   const [isTrackingReturn, setIsTrackingReturn] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setActiveTab(initialTab);
       setSent(false);
       setSubmittedReturn(null);
+      setFormError(null);
       if (prefillOrderNumber) {
         setRetOrderNumber(prefillOrderNumber);
         setTrackCodeOrOrder(prefillOrderNumber);
@@ -106,11 +112,16 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
   const handleComplaintSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !phone.trim() || !message.trim()) return;
+    setFormError(null);
+    const cleanPhone = phone.replace(/[^0-9+]/g, '');
+    if (name.trim().length < 2 || cleanPhone.length < 8 || message.trim().length < 3) {
+      setFormError('يرجى إدخال الاسم، رقم هاتف صحيح (8 أرقام على الأقل)، وتفاصيل الرسالة.');
+      return;
+    }
     submitComplaint({
       type,
       customerName: name,
-      customerPhone: phone,
+      customerPhone: cleanPhone,
       orderNumber: orderNum,
       message,
     });
@@ -123,6 +134,12 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
   const handleReturnSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
+    const cleanPhone = retPhone.replace(/[^0-9]/g, '');
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      setFormError('يرجى إدخال رقم هاتف صحيح مكون من 10 إلى 15 رقمًا.');
+      return;
+    }
     const validItems = retItems
       .map((it) => {
         const matchedProd = products.find((p) => p.name.trim() === it.productName.trim());
@@ -130,25 +147,26 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
           ...it,
           productId: it.productId || matchedProd?.id,
           productName: it.productName.trim(),
-          quantity: Math.max(1, it.quantity || 1),
+          quantity: Math.max(1, Math.min(500, Math.floor(it.quantity || 1))),
         };
       })
-      .filter((it) => it.productName.length > 0);
+      .filter((it) => it.productName.length > 0)
+      .slice(0, 20);
 
     if (
       !retOrderNumber.trim() ||
-      !retName.trim() ||
-      !retPhone.trim() ||
+      retName.trim().length < 2 ||
       validItems.length === 0 ||
-      !retReason.trim()
+      retReason.trim().length < 3
     ) {
+      setFormError('يرجى استكمال رقم الطلب واسم العميل وسبب الاستبدال/المرتجع وإضافة منتج واحد على الأقل.');
       return;
     }
 
     const created = submitReturnRequest({
       orderNumber: retOrderNumber,
       customerName: retName,
-      customerPhone: retPhone,
+      customerPhone: cleanPhone,
       productName: validItems.map((it) => `${it.productName} (×${it.quantity})`).join('، '),
       returnedItems: validItems,
       requestType: retType,
@@ -187,22 +205,22 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl bg-white text-slate-900 rounded-2xl border border-slate-200 overflow-hidden my-auto max-h-[90vh] flex flex-col"
+        className="w-full max-w-3xl bg-white dark:bg-[#121a2f] text-slate-900 dark:text-[#eaf0fd] rounded-2xl border border-slate-200 dark:border-[#29365a] overflow-hidden my-auto max-h-[90vh] flex flex-col shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-          <h2 className="text-lg font-bold text-slate-900">عن طابا وخدمة العملاء</h2>
+        <div className="px-6 py-4 border-b border-slate-200 dark:border-[#29365a] flex items-center justify-between">
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white">عن طابا وخدمة العملاء</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label="إغلاق"
-            className="w-9 h-9 rounded-lg border border-slate-200 flex items-center justify-center text-slate-600 hover:text-slate-900 cursor-pointer"
+            className="w-9 h-9 rounded-lg border border-slate-200 dark:border-[#29365a] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="px-6 py-3 border-b border-slate-100 flex items-center gap-2 overflow-x-auto">
+        <div className="px-6 py-3 border-b border-slate-100 dark:border-[#253152] flex items-center gap-2 overflow-x-auto">
           {[
             { id: 'about' as const, label: 'من نحن', icon: Info },
             { id: 'faq' as const, label: 'أبرز الأسئلة', icon: HelpCircle },
@@ -220,10 +238,10 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   setSent(false);
                   setSubmittedReturn(null);
                 }}
-                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
                   activeTab === item.id
                     ? 'bg-[#1D4ED8] text-white'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    : 'bg-slate-100 dark:bg-[#192340] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#223056]'
                 }`}
               >
                 <Icon className="w-4 h-4" />
@@ -233,13 +251,13 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
           })}
         </div>
 
-        <div className="overflow-y-auto p-6 space-y-5 text-sm text-slate-700 leading-relaxed">
+        <div className="overflow-y-auto p-6 space-y-5 text-sm text-slate-700 dark:text-slate-300 leading-relaxed">
           {activeTab === 'about' && (
             <div className="space-y-5">
               <div className="rounded-2xl bg-gradient-to-l from-[#0b347e] to-[#1554b9] text-white p-6 flex flex-col sm:flex-row items-center gap-5">
                 <div className="bg-white rounded-2xl px-4 py-2.5 shrink-0">
-                  <img
-                    src={settings.brandLogoUrl || '/assets/aistudio/IMG_0035_58f5bab1.jpeg'}
+                  <BrandLogo
+                    src={settings.brandLogoUrl}
                     alt="شعار معرض طابا"
                     className="h-16 w-auto object-contain"
                   />
@@ -247,39 +265,59 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                 <div className="text-center sm:text-right space-y-1.5">
                   <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-200">
                     <Award className="w-4 h-4" />
-                    <span>18 عامًا من الثقة منذ 2008</span>
+                    <span>19 عامًا من الثقة منذ 2008</span>
                   </div>
                   <h3 className="text-xl font-extrabold">معرض طابا — كل احتياجات بيتك في مكان واحد</h3>
                   <p className="text-xs sm:text-sm text-white/90">{settings.storeTagline}</p>
                 </div>
               </div>
 
-              <div className="space-y-3 text-slate-700 leading-relaxed">
+              <div className="space-y-3 text-slate-700 dark:text-slate-300 leading-relaxed">
                 {aboutLines.map((line, i) => (
                   <p key={i}>{line}</p>
                 ))}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex items-start gap-2.5 text-xs sm:text-sm">
+                <div className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-slate-50 dark:bg-[#16203a] p-4 flex items-start gap-2.5 text-xs sm:text-sm">
                   <MapPin className="w-4 h-4 text-[#d9273e] shrink-0 mt-0.5" />
                   <div>
-                    <div className="font-bold text-slate-900">مقر المعرض</div>
-                    <div className="text-slate-600 mt-0.5">{settings.storeLocation || 'القناطر الخيرية'}</div>
+                    <div className="font-bold text-slate-900 dark:text-white">مقر المعرض</div>
+                    <div className="text-slate-600 dark:text-slate-300 mt-0.5">{settings.storeLocation || 'القناطر الخيرية'}</div>
                   </div>
                 </div>
-                <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 flex items-start gap-2.5 text-xs sm:text-sm">
-                  <Clock className="w-4 h-4 text-[#1554b9] shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold text-slate-900">مواعيد العمل والطلبات</div>
-                    <div className="text-slate-600 mt-0.5">{settings.dailyOrderHours}</div>
+                <div className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-slate-50 dark:bg-[#16203a] p-4 flex items-start gap-2.5 text-xs sm:text-sm">
+                  <Clock className="w-4 h-4 text-[#1554b9] dark:text-blue-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold text-slate-900 dark:text-white">مواعيد العمل والطلبات</div>
+                    <div className="text-slate-600 dark:text-slate-300">{settings.dailyOrderHours}</div>
+                    {settings.businessHours.enabled && (() => {
+                      const hs = getStoreBusinessHoursStatus(settings.businessHours);
+                      return (
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold ${
+                            hs.isOpenNow
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                              : 'bg-amber-100 text-amber-900 dark:bg-amber-950/60 dark:text-amber-300'
+                          }`}
+                        >
+                          {hs.isOpenNow
+                            ? `مفتوح الآن (${hs.formattedRange})`
+                            : `خارج ساعات العمل الآن (${hs.formattedRange})`}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <a
-                  href={buildGeneralWhatsAppUrl(undefined, settings.whatsappNumber)}
+                  href={buildGeneralWhatsAppUrl(
+                    undefined,
+                    settings.whatsappNumber,
+                    settings.businessHours
+                  )}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#168b53] hover:bg-[#147a49] text-white text-xs sm:text-sm font-bold"
@@ -323,9 +361,9 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     href={siteUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 text-slate-800 hover:bg-slate-50 text-xs sm:text-sm font-semibold"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-slate-200 dark:border-[#29365a] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1a2544] text-xs sm:text-sm font-semibold"
                   >
-                    <Globe className="w-4 h-4 text-[#1554b9]" />
+                    <Globe className="w-4 h-4 text-[#1554b9] dark:text-blue-400" />
                     <span>الموقع الرسمي</span>
                   </a>
                 )}
@@ -336,9 +374,9 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
           {activeTab === 'faq' && (
             <div className="space-y-3">
               {faqs.map((faq) => (
-                <div key={faq.id} className="rounded-xl border border-slate-200 p-4">
-                  <h3 className="font-bold text-slate-900">{faq.question}</h3>
-                  <p className="mt-2 text-slate-600">{faq.answer}</p>
+                <div key={faq.id} className="rounded-xl border border-slate-200 dark:border-[#29365a] dark:bg-[#16203a] p-4">
+                  <h3 className="font-bold text-slate-900 dark:text-white">{faq.question}</h3>
+                  <p className="mt-2 text-slate-600 dark:text-slate-300">{faq.answer}</p>
                 </div>
               ))}
             </div>
@@ -347,14 +385,14 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
           {activeTab === 'returns' && (
             <div className="space-y-5">
               {/* Sub-tabs: Submit vs Track Return/Exchange */}
-              <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3">
+              <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 dark:border-[#29365a] pb-3">
                 <button
                   type="button"
                   onClick={() => setReturnsSubTab('submit')}
                   className={`px-4 py-2 rounded-lg text-xs font-bold cursor-pointer ${
                     returnsSubTab === 'submit'
                       ? 'bg-[#1D4ED8] text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      : 'bg-slate-100 dark:bg-[#192340] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#223056]'
                   }`}
                 >
                   تقديم طلب استبدال / استرجاع
@@ -365,7 +403,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold cursor-pointer ${
                     returnsSubTab === 'track'
                       ? 'bg-[#1D4ED8] text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      : 'bg-slate-100 dark:bg-[#192340] text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#223056]'
                   }`}
                 >
                   <Search className="w-3.5 h-3.5" />
@@ -376,8 +414,8 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
               {returnsSubTab === 'submit' ? (
                 <div className="space-y-5">
                   <div className="space-y-2.5">
-                    <h3 className="text-base font-bold text-slate-900">سياسة الاستبدال والاسترجاع</h3>
-                    <ul className="list-disc pr-5 space-y-1.5 text-slate-600 text-xs sm:text-sm">
+                    <h3 className="text-base font-bold text-slate-900 dark:text-white">سياسة الاستبدال والاسترجاع</h3>
+                    <ul className="list-disc pr-5 space-y-1.5 text-slate-600 dark:text-slate-300 text-xs sm:text-sm">
                       {returnLines.map((line, i) => (
                         <li key={i}>{line}</li>
                       ))}
@@ -387,21 +425,21 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   {/* Interactive Multi-Item Return / Exchange Request Form */}
                   <form
                     onSubmit={handleReturnSubmit}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 sm:p-5 space-y-4"
+                    className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-slate-50 dark:bg-[#16203a] p-4 sm:p-5 space-y-4"
                   >
-                    <h4 className="text-sm font-bold text-slate-900">
+                    <h4 className="text-sm font-bold text-slate-900 dark:text-white">
                       تسجيل طلب استبدال أو استرجاع جديد
                     </h4>
 
                     {submittedReturn ? (
-                      <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 space-y-3">
-                        <div className="text-emerald-900 font-bold text-sm">
+                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 p-4 space-y-3">
+                        <div className="text-emerald-900 dark:text-emerald-200 font-bold text-sm">
                           تم استلام طلب {submittedReturn.requestType} وتسجيل المنتجات المرتجعة بنجاح!
                         </div>
-                        <div className="rounded-lg bg-white border border-emerald-200 p-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="rounded-lg bg-white dark:bg-[#0d1424] border border-emerald-200 dark:border-emerald-800/60 p-3 flex flex-wrap items-center justify-between gap-2">
                           <div>
-                            <div className="text-xs text-slate-500">كود متابعة الاستبدال / المرتجع:</div>
-                            <div className="text-lg font-extrabold text-[#0b347e] font-mono tabular-nums">
+                            <div className="text-xs text-slate-500 dark:text-slate-400">كود متابعة الاستبدال / المرتجع:</div>
+                            <div className="text-lg font-extrabold text-[#0b347e] dark:text-blue-300 font-mono tabular-nums">
                               {submittedReturn.returnCode}
                             </div>
                           </div>
@@ -409,11 +447,11 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                             <button
                               type="button"
                               onClick={() => handleCopyRetCode(submittedReturn.returnCode)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-[#192340] text-slate-800 dark:text-slate-200 text-xs font-bold cursor-pointer"
                             >
                               {retCodeCopied ? (
                                 <>
-                                  <Check className="w-3.5 h-3.5 text-emerald-700" />
+                                  <Check className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
                                   <span>تم النسخ</span>
                                 </>
                               ) : (
@@ -453,7 +491,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                               className={`px-4 py-1.5 rounded-lg text-xs font-bold cursor-pointer ${
                                 retType === t
                                   ? 'bg-[#1D4ED8] text-white'
-                                  : 'bg-white border border-slate-200 text-slate-700'
+                                  : 'bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-[#29365a] text-slate-700 dark:text-slate-200'
                               }`}
                             >
                               طلب {t}
@@ -468,7 +506,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                             value={retOrderNumber}
                             onChange={(e) => setRetOrderNumber(e.target.value)}
                             placeholder="رقم الطلب (مثال: TABA-1001) *"
-                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm uppercase tabular-nums"
+                            className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-sm uppercase tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                           />
                           <input
                             type="tel"
@@ -476,7 +514,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                             value={retPhone}
                             onChange={(e) => setRetPhone(e.target.value)}
                             placeholder="رقم الهاتف المسجل *"
-                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm tabular-nums"
+                            className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                           />
                           <input
                             type="text"
@@ -484,14 +522,14 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                             value={retName}
                             onChange={(e) => setRetName(e.target.value)}
                             placeholder="اسم العميل *"
-                            className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                            className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
                           />
                         </div>
 
                         {/* Returned Products Builder */}
                         <div className="space-y-2">
                           <div className="flex items-center justify-between">
-                            <span className="text-xs font-bold text-slate-800">
+                            <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
                               المنتجات المطلوب استبدالها / استرجاعها *
                             </span>
                             <button
@@ -502,7 +540,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                                   { productName: '', quantity: 1, condition: 'سليم بغلافه' },
                                 ])
                               }
-                              className="inline-flex items-center gap-1 text-xs font-bold text-[#1D4ED8] hover:underline cursor-pointer"
+                              className="inline-flex items-center gap-1 text-xs font-bold text-[#1D4ED8] dark:text-blue-300 hover:underline cursor-pointer"
                             >
                               <Plus className="w-3.5 h-3.5" />
                               <span>إضافة منتج آخر</span>
@@ -518,7 +556,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                           {retItems.map((item, idx) => (
                             <div
                               key={idx}
-                              className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded-lg bg-white border border-slate-200 p-2.5"
+                              className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center rounded-lg bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-[#29365a] p-2.5"
                             >
                               <input
                                 type="text"
@@ -532,7 +570,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                                   );
                                 }}
                                 placeholder="اسم المنتج *"
-                                className="sm:col-span-6 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs"
+                                className="sm:col-span-6 rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] dark:text-white px-2.5 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
                               />
                               <input
                                 type="number"
@@ -546,7 +584,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                                   );
                                 }}
                                 aria-label="الكمية"
-                                className="sm:col-span-2 rounded-lg border border-slate-200 px-2.5 py-1.5 text-xs tabular-nums"
+                                className="sm:col-span-2 rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] dark:text-white px-2.5 py-1.5 text-xs tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                               />
                               <select
                                 value={item.condition}
@@ -556,7 +594,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                                     prev.map((x, i) => (i === idx ? { ...x, condition: cond } : x))
                                   );
                                 }}
-                                className="sm:col-span-3 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs"
+                                className="sm:col-span-3 rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] dark:text-white px-2 py-1.5 text-xs focus:border-[#1D4ED8] focus:outline-none"
                               >
                                 <option value="سليم بغلافه">سليم بغلافه</option>
                                 <option value="تالف / عيب صناعة">تالف / عيب صناعة</option>
@@ -586,8 +624,13 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                           value={retReason}
                           onChange={(e) => setRetReason(e.target.value)}
                           placeholder="اذكر سبب الاستبدال أو المرتجع بالتفصيل..."
-                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                          className="w-full rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
                         />
+                        {formError && (
+                          <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300">
+                            {formError}
+                          </div>
+                        )}
                         <button
                           type="submit"
                           className="px-5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-bold cursor-pointer"
@@ -608,9 +651,9 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       setIsTrackingReturn(false);
                       setTrackSearched(true);
                     }}
-                    className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-3"
+                    className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-slate-50 dark:bg-[#16203a] p-4 space-y-3"
                   >
-                    <p className="text-xs text-slate-600">
+                    <p className="text-xs text-slate-600 dark:text-slate-300">
                       أدخل رقم هاتفك المسجل وكود المرتجع (مثال: RET-...) لمتابعة حالة المراجعة.
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -620,7 +663,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                         value={trackPhone}
                         onChange={(e) => setTrackPhone(e.target.value)}
                         placeholder="رقم الهاتف المسجل *"
-                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs sm:text-sm tabular-nums"
+                        className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-xs sm:text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                       />
                       <input
                         type="text"
@@ -628,7 +671,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                         value={trackCodeOrOrder}
                         onChange={(e) => setTrackCodeOrOrder(e.target.value)}
                         placeholder="كود المرتجع (RET-...) *"
-                        className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs sm:text-sm uppercase tabular-nums"
+                        className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2 text-xs sm:text-sm uppercase tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                       />
                       <button
                         type="submit"
@@ -641,7 +684,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   </form>
 
                   {trackSearched && !isTrackingReturn && trackedReturns.length === 0 ? (
-                    <div className="rounded-xl border border-slate-200 p-6 text-center text-xs sm:text-sm text-slate-500">
+                    <div className="rounded-xl border border-slate-200 dark:border-[#29365a] p-6 text-center text-xs sm:text-sm text-slate-500 dark:text-slate-400">
                       لم يتم العثور على طلبات استبدال أو مرتجع مطابقة لهذه البيانات.
                     </div>
                   ) : (
@@ -649,46 +692,46 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       {trackedReturns.map((req) => (
                         <div
                           key={req.id}
-                          className="rounded-xl border border-slate-200 bg-white p-4 space-y-3 text-xs sm:text-sm"
+                          className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] p-4 space-y-3 text-xs sm:text-sm"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
-                              <span className="font-extrabold text-[#0b347e] tabular-nums">
+                              <span className="font-extrabold text-[#0b347e] dark:text-blue-300 tabular-nums">
                                 {req.returnCode}
                               </span>
                               <span className="text-slate-400 mx-1.5">·</span>
-                              <span className="font-bold text-slate-800">
+                              <span className="font-bold text-slate-800 dark:text-slate-200">
                                 {req.requestType} على طلب {req.orderNumber}
                               </span>
                             </div>
                             <span
                               className={`px-2.5 py-1 rounded text-xs font-bold ${
                                 req.status === 'مرفوض'
-                                  ? 'bg-red-100 text-[#DC2626]'
+                                  ? 'bg-red-100 text-[#DC2626] dark:bg-red-950/60 dark:text-red-300'
                                   : req.status === 'تم الاستبدال / الاسترجاع' ||
                                     req.status === 'تمت الموافقة'
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : 'bg-blue-100 text-[#1D4ED8]'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                  : 'bg-blue-100 text-[#1D4ED8] dark:bg-blue-950/60 dark:text-blue-300'
                               }`}
                             >
                               {req.status}
                             </span>
                           </div>
 
-                          <div className="text-xs text-slate-600">
+                          <div className="text-xs text-slate-600 dark:text-slate-300">
                             <strong>السبب المسجل:</strong> {req.reason}
                           </div>
 
                           {req.assignedStaffName && (
-                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg">
-                              <UserCheck className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-[#0d1424] border border-slate-200 dark:border-[#29365a] px-2.5 py-1 rounded-lg">
+                              <UserCheck className="w-3.5 h-3.5 text-[#1D4ED8] dark:text-blue-400" />
                               <span>المسؤول عن المراجعة: {req.assignedStaffName}</span>
                             </div>
                           )}
 
-                          <div className="space-y-1.5 border-t border-slate-100 pt-2">
-                            <div className="text-xs font-bold text-slate-800">المنتجات المرتجعة:</div>
-                            <ul className="space-y-1 text-xs text-slate-700">
+                          <div className="space-y-1.5 border-t border-slate-100 dark:border-[#253152] pt-2">
+                            <div className="text-xs font-bold text-slate-800 dark:text-white">المنتجات المرتجعة:</div>
+                            <ul className="space-y-1 text-xs text-slate-700 dark:text-slate-300">
                               {req.returnedItems.map((it, i) => (
                                 <li key={i} className="flex items-center justify-between gap-2">
                                   <span>
@@ -701,7 +744,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                           </div>
 
                           {req.adminNote && (
-                            <div className="rounded-lg bg-blue-50 border border-blue-200 p-2.5 text-xs text-[#0b347e]">
+                            <div className="rounded-lg bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 p-2.5 text-xs text-[#0b347e] dark:text-blue-200">
                               <strong>رد الإدارة:</strong> {req.adminNote}
                             </div>
                           )}
@@ -716,8 +759,8 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
           {activeTab === 'privacy' && (
             <div className="space-y-4">
-              <h3 className="text-base font-bold text-slate-900">سياسة الخصوصية وحماية بيانات العملاء</h3>
-              <ul className="list-disc pr-5 space-y-2 text-slate-600">
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">سياسة الخصوصية وحماية بيانات العملاء</h3>
+              <ul className="list-disc pr-5 space-y-2 text-slate-600 dark:text-slate-300">
                 {privacyLines.map((line, i) => (
                   <li key={i}>{line}</li>
                 ))}
@@ -727,9 +770,9 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
           {activeTab === 'complaints' && (
             <form onSubmit={handleComplaintSubmit} className="space-y-4">
-              <h3 className="text-base font-bold text-slate-900">تقديم شكوى أو مقترح</h3>
+              <h3 className="text-base font-bold text-slate-900 dark:text-white">تقديم شكوى أو مقترح</h3>
               {sent ? (
-                <div className="rounded-xl bg-emerald-50 border border-emerald-200 p-4 text-emerald-800 font-medium">
+                <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/60 p-4 text-emerald-800 dark:text-emerald-200 font-medium">
                   شكرًا لتواصلك مع معرض طابا. تم تسجيل رسالتك وستقوم الإدارة بمراجعتها والرد عليك في أقرب وقت.
                 </div>
               ) : (
@@ -741,7 +784,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       className={`px-4 py-2 rounded-lg text-xs font-bold cursor-pointer ${
                         type === 'مقترح'
                           ? 'bg-[#1D4ED8] text-white'
-                          : 'border border-slate-200 text-slate-700'
+                          : 'border border-slate-200 dark:border-[#29365a] text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       مقترح تطوير
@@ -752,7 +795,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       className={`px-4 py-2 rounded-lg text-xs font-bold cursor-pointer ${
                         type === 'شكوى'
                           ? 'bg-[#DC2626] text-white'
-                          : 'border border-slate-200 text-slate-700'
+                          : 'border border-slate-200 dark:border-[#29365a] text-slate-700 dark:text-slate-300'
                       }`}
                     >
                       تسجيل شكوى
@@ -765,7 +808,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="الاسم الكامل *"
-                      className="rounded-lg border border-slate-200 px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                      className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
                     />
                     <input
                       type="tel"
@@ -773,7 +816,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                       value={phone}
                       onChange={(e) => setPhone(e.target.value)}
                       placeholder="رقم الهاتف للتواصل *"
-                      className="rounded-lg border border-slate-200 px-3 py-2.5 text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
+                      className="rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2.5 text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                     />
                   </div>
                   <input
@@ -781,7 +824,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     value={orderNum}
                     onChange={(e) => setOrderNum(e.target.value)}
                     placeholder="رقم الطلب (اختياري — مثال: TABA-1001)"
-                    className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
                   />
                   <textarea
                     rows={4}
@@ -789,8 +832,13 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     value={message}
                     onChange={(e) => setMessage(e.target.value)}
                     placeholder="اكتب تفاصيل الشكوى أو المقترح..."
-                    className="w-full rounded-lg border border-slate-200 px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                    className="w-full rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] dark:text-white px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
                   />
+                  {formError && (
+                    <div className="rounded-lg bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/60 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300">
+                      {formError}
+                    </div>
+                  )}
                   <button
                     type="submit"
                     className="px-6 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-bold cursor-pointer"
