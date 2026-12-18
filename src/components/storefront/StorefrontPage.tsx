@@ -31,8 +31,15 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { BrandLogo } from '../BrandLogo';
 import { useTaba } from '../../context/TabaContext';
-import { AvailabilityStatus, Banner, Product, ProductVisualKind } from '../../types/taba';
+import {
+  AvailabilityStatus,
+  Banner,
+  MissingProductMode,
+  Product,
+  ProductVisualKind,
+} from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
+import { getSmartAlternatives, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 import { BannerCarousel } from './BannerCarousel';
 import { CartDrawer } from './CartDrawer';
@@ -84,9 +91,14 @@ export const StorefrontPage: React.FC = () => {
   const [isFavoritesOpen, setIsFavoritesOpen] = useState(false);
   const [isTrackingOpen, setIsTrackingOpen] = useState(false);
   const [isOffersOpen, setIsOffersOpen] = useState(false);
-  const [missingProductState, setMissingProductState] = useState<{ open: boolean; query: string }>({
+  const [missingProductState, setMissingProductState] = useState<{
+    open: boolean;
+    query: string;
+    mode: MissingProductMode;
+  }>({
     open: false,
     query: '',
+    mode: 'both',
   });
   const [isGuideVideoOpen, setIsGuideVideoOpen] = useState(false);
   const [isSiteFeedbackOpen, setIsSiteFeedbackOpen] = useState(false);
@@ -109,6 +121,17 @@ export const StorefrontPage: React.FC = () => {
   });
 
   const catalogAnchorRef = useRef<HTMLDivElement>(null);
+  const missingProductSectionRef = useRef<HTMLElement>(null);
+
+  const scrollToMissingProductSection = () => {
+    closeFullProductPage();
+    window.setTimeout(() => {
+      const target = missingProductSectionRef.current;
+      if (target) {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 80);
+  };
 
   const triggerAddToast = (productName: string) => {
     setToastProduct(productName);
@@ -179,39 +202,74 @@ export const StorefrontPage: React.FC = () => {
     quickFilter !== 'all' ||
     sortBy !== 'default';
 
+  const categoryNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of categories) map.set(c.id, c.name);
+    return map;
+  }, [categories]);
+
   const filteredProducts = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     const now = Date.now();
-    const matches = visibleProducts.filter((p) => {
-      if (selectedCategoryId !== 'all' && p.categoryId !== selectedCategoryId) return false;
-      if (availabilityFilter !== 'all' && p.availability !== availabilityFilter) return false;
-      if (quickFilter === 'new' && !p.isNew) return false;
+    const scoredMatches: Array<{ product: Product; score: number }> = [];
+
+    for (const p of visibleProducts) {
+      if (selectedCategoryId !== 'all' && p.categoryId !== selectedCategoryId) continue;
+      if (availabilityFilter !== 'all' && p.availability !== availabilityFilter) continue;
+      if (quickFilter === 'new' && !p.isNew) continue;
       if (quickFilter === 'offer') {
         const started = !p.offerStartsAt || new Date(p.offerStartsAt).getTime() <= now;
         const notExpired = !p.offerExpiresAt || new Date(p.offerExpiresAt).getTime() > now;
-        if (!p.isOffer || !started || !notExpired) return false;
+        if (!p.isOffer || !started || !notExpired) continue;
       }
       if (q) {
-        const catName = categories.find((c) => c.id === p.categoryId)?.name ?? '';
-        const haystack = `${p.name} ${p.shortDescription} ${catName}`.toLowerCase();
-        if (!haystack.includes(q)) return false;
+        const catName = categoryNameById.get(p.categoryId) ?? '';
+        const score = scoreSmartProductSearch(p, q, catName);
+        if (score <= 0) continue;
+        scoredMatches.push({ product: p, score });
+      } else {
+        scoredMatches.push({ product: p, score: 1 });
       }
-      return true;
-    });
+    }
 
     if (sortBy === 'mostRequested') {
-      return [...matches].sort((a, b) => b.requestCount - a.requestCount);
+      return scoredMatches
+        .sort((a, b) => b.product.requestCount - a.product.requestCount)
+        .map((m) => m.product);
     }
     if (sortBy === 'newest') {
-      return [...matches].sort(
-        (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-      );
+      return scoredMatches
+        .sort(
+          (a, b) =>
+            new Date(b.product.createdAt).getTime() - new Date(a.product.createdAt).getTime()
+        )
+        .map((m) => m.product);
     }
     if (sortBy === 'nameAsc') {
-      return [...matches].sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+      return scoredMatches
+        .sort((a, b) => a.product.name.localeCompare(b.product.name, 'ar'))
+        .map((m) => m.product);
     }
-    return matches;
-  }, [visibleProducts, selectedCategoryId, availabilityFilter, quickFilter, searchQuery, categories, sortBy]);
+    if (q) {
+      return scoredMatches
+        .sort((a, b) => b.score - a.score || a.product.name.localeCompare(b.product.name, 'ar'))
+        .map((m) => m.product);
+    }
+    return scoredMatches.map((m) => m.product);
+  }, [
+    visibleProducts,
+    selectedCategoryId,
+    availabilityFilter,
+    quickFilter,
+    searchQuery,
+    categoryNameById,
+    sortBy,
+  ]);
+
+  const smartAlternatives = useMemo(() => {
+    if (filteredProducts.length > 0 || !searchQuery.trim()) return [];
+    return getSmartAlternatives(searchQuery, visibleProducts, categoryNameById, 4);
+  }, [filteredProducts.length, searchQuery, visibleProducts, categoryNameById]);
 
   const newestProducts = useMemo(
     () =>
@@ -485,8 +543,9 @@ export const StorefrontPage: React.FC = () => {
         }}
         onOpenOffersPage={() => setIsOffersOpen(true)}
         onOpenMissingProduct={(prefill) =>
-          setMissingProductState({ open: true, query: prefill ?? searchQuery })
+          setMissingProductState({ open: true, query: prefill ?? searchQuery, mode: 'both' })
         }
+        onGoToMissingProductSection={scrollToMissingProductSection}
         onOpenGuideVideo={() => setIsGuideVideoOpen(true)}
         onOpenSiteFeedback={() => setIsSiteFeedbackOpen(true)}
         onShowAllResults={() => {
@@ -570,6 +629,56 @@ export const StorefrontPage: React.FC = () => {
         {/* 3-Banner Block: 1 Wide Carousel + 2 Side-by-Side Promo Banners */}
         {settings.theme.showBanners && <BannerCarousel onBannerAction={handleBannerAction} />}
 
+        {/* Dedicated Missing Product & Suggestion Section (Directly below main banners) */}
+        <section
+          id="missing-products-section"
+          ref={missingProductSectionRef}
+          className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-5 scroll-mt-24"
+        >
+          <div
+            className={`${resolvedTheme.cardRadius} border border-blue-200 dark:border-[#29365a] bg-gradient-to-l from-blue-50/90 via-white to-white dark:from-[#182544] dark:via-[#16203a] dark:to-[#16203a] p-5 sm:p-7 shadow-[0_6px_18px_rgba(20,45,90,0.05)]`}
+          >
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+              <div className="flex items-start gap-3.5 max-w-2xl">
+                <span className="w-12 h-12 rounded-2xl bg-[#0b347e] text-white flex items-center justify-center shrink-0">
+                  <SearchX className="w-6 h-6" />
+                </span>
+                <div className="space-y-1.5">
+                  <h3 className="text-lg sm:text-xl font-extrabold text-[#17243e] dark:text-[#eaf0fd]">
+                    مش لاقي المنتج اللي بتدور عليه؟
+                  </h3>
+                  <p className="text-xs sm:text-sm text-[#4a5875] dark:text-[#b4c2e0] leading-relaxed">
+                    اطلبه مباشرة من معرض طابا أو اقترح إضافته على الموقع - ممكن يكون موجودًا بالمحل بالفعل.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMissingProductState({ open: true, query: searchQuery, mode: 'order_only' })
+                  }
+                  className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl bg-[#0b347e] hover:bg-[#082964] text-white text-xs sm:text-sm font-extrabold transition-colors cursor-pointer"
+                >
+                  <PackageSearch className="w-4 h-4 shrink-0" />
+                  <span>طلب منتج من معرض طابا</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMissingProductState({ open: true, query: searchQuery, mode: 'suggest_only' })
+                  }
+                  className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl border border-[#0b347e]/25 dark:border-blue-400/35 bg-white dark:bg-[#10192e] hover:bg-blue-50 dark:hover:bg-[#1b294a] text-[#0b347e] dark:text-blue-200 text-xs sm:text-sm font-extrabold transition-colors cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 shrink-0" />
+                  <span>اقتراح إضافة منتج للموقع</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Centered Tagline */}
         {settings.storeTagline && (
           <p className="mx-auto max-w-[1240px] px-4 text-center text-sm sm:text-base font-semibold text-[#69758d] dark:text-[#9aa8c7] mt-5 mb-2">
@@ -600,7 +709,7 @@ export const StorefrontPage: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => setMissingProductState({ open: true, query: searchQuery })}
+              onClick={() => setMissingProductState({ open: true, query: searchQuery, mode: 'both' })}
               className="rounded-2xl border border-blue-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] p-3 sm:p-3.5 text-right flex items-center gap-3 hover:-translate-y-0.5 transition-all shadow-xs cursor-pointer"
             >
               <span className="w-10 h-10 rounded-xl bg-[#0b347e] text-white flex items-center justify-center shrink-0">
@@ -852,36 +961,64 @@ export const StorefrontPage: React.FC = () => {
             </div>
 
             {filteredProducts.length === 0 ? (
-              <div
-                className={`${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] p-10 text-center space-y-3`}
-              >
-                <div className="text-base font-bold">لا توجد منتجات مطابقة لبحثك</div>
-                <p className="text-xs sm:text-sm text-[#69758d] dark:text-[#9aa8c7]">
-                  جرّب البحث بكلمة أخرى أو اطلب توفير المنتج مباشرة من إدارة معرض طابا.
-                </p>
-                <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setMissingProductState({ open: true, query: searchQuery })}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-extrabold cursor-pointer"
-                  >
-                    <SearchX className="w-4 h-4" />
-                    <span>مش لاقي المنتج؟ اطلبه أو اقترح إضافته الآن</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSearchQuery('');
-                      setSelectedCategoryId('all');
-                      setAvailabilityFilter('all');
-                      setQuickFilter('all');
-                      setSortBy('default');
-                    }}
-                    className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
-                  >
-                    عرض كل التشكيلة
-                  </button>
+              <div className="space-y-6">
+                <div
+                  className={`${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] p-8 sm:p-10 text-center space-y-3`}
+                >
+                  <div className="text-base font-bold">لا توجد منتجات مطابقة تمامًا لبحثك</div>
+                  <p className="text-xs sm:text-sm text-[#69758d] dark:text-[#9aa8c7]">
+                    {smartAlternatives.length > 0
+                      ? 'رشّحنا لك أقرب البدائل المتوفرة بالأسفل — أو اطلب توفير المنتج مباشرة من إدارة معرض طابا.'
+                      : 'جرّب البحث بكلمة أخرى أو اطلب توفير المنتج مباشرة من إدارة معرض طابا.'}
+                  </p>
+                  <div className="pt-1 flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMissingProductState({ open: true, query: searchQuery, mode: 'both' })
+                      }
+                      className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-extrabold cursor-pointer"
+                    >
+                      <SearchX className="w-4 h-4" />
+                      <span>مش لاقي المنتج؟ اطلبه أو اقترح إضافته الآن</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSelectedCategoryId('all');
+                        setAvailabilityFilter('all');
+                        setQuickFilter('all');
+                        setSortBy('default');
+                      }}
+                      className="px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold cursor-pointer"
+                    >
+                      عرض كل التشكيلة
+                    </button>
+                  </div>
                 </div>
+
+                {smartAlternatives.length > 0 && (
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-2">
+                      <Sparkles className="w-4 h-4 text-[#1554b9] dark:text-blue-400" />
+                      <h3 className="text-sm sm:text-base font-extrabold text-[#102042] dark:text-white">
+                        بدائل متوفرة قريبة من بحثك
+                      </h3>
+                    </div>
+                    <div className={`grid grid-cols-2 ${resolvedTheme.desktopGridCols} gap-3 sm:gap-4`}>
+                      {smartAlternatives.map((alt) => (
+                        <ProductCard
+                          key={alt.id}
+                          product={alt}
+                          onOpenDetail={openFullProductPage}
+                          onQuickView={setSelectedProduct}
+                          onQuickAddFeedback={triggerAddToast}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className={`grid grid-cols-2 ${resolvedTheme.desktopGridCols} gap-3 sm:gap-4`}>
@@ -1087,7 +1224,9 @@ export const StorefrontPage: React.FC = () => {
         }}
         onOpenInfoHub={(tab) => setInfoHubState({ open: true, tab })}
         onOpenOffersPage={() => setIsOffersOpen(true)}
-        onOpenMissingProduct={() => setMissingProductState({ open: true, query: '' })}
+        onOpenMissingProduct={() =>
+          setMissingProductState({ open: true, query: '', mode: 'both' })
+        }
         onOpenGuideVideo={() => setIsGuideVideoOpen(true)}
         onOpenSiteFeedback={() => setIsSiteFeedbackOpen(true)}
       />
@@ -1144,6 +1283,7 @@ export const StorefrontPage: React.FC = () => {
       <MissingProductModal
         isOpen={missingProductState.open}
         initialQuery={missingProductState.query}
+        initialMode={missingProductState.mode}
         onClose={() => setMissingProductState((prev) => ({ ...prev, open: false }))}
       />
 
@@ -1157,7 +1297,9 @@ export const StorefrontPage: React.FC = () => {
           setTrackingPrefill({ orderNumber: '', phone: '' });
           setIsTrackingOpen(true);
         }}
-        onOpenMissingProduct={() => setMissingProductState({ open: true, query: '' })}
+        onOpenMissingProduct={() =>
+          setMissingProductState({ open: true, query: '', mode: 'both' })
+        }
       />
 
       <SiteFeedbackModal

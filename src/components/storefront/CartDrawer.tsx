@@ -30,49 +30,19 @@ import {
 import { BrandLogo } from '../BrandLogo';
 import { ProductVisual } from '../ProductVisual';
 import { formatTrackingSecret } from '../../utils/crypto';
-
-const SAVED_ADDRESS_KEY = 'taba_saved_customer_address_v1';
-
-interface CartDrawerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  onOpenTrackingWithOrder: (orderNumber: string, phone: string, trackingSecret?: string) => void;
-}
-
-export const CartDrawer: React.FC<CartDrawerProps> = ({
-  isOpen,
-  onClose,
-  onOpenTrackingWithOrder,
-}) => {
-  const {
-    cart,
-    products,
-    zones,
-    settings,
-    updateCartQty,
-    removeFromCart,
-    clearCart,
-    validateCouponAsync,
-    submitOrder,
-  } = useTaba();
-
-  const activeZones = useMemo(() => zones.filter((z) => z.isActive), [zones]);
-  const hoursStatus = getStoreBusinessHoursStatus(settings.businessHours);
-
-  const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [zoneId, setZoneId] = useState<string>(() => activeZones[0]?.id ?? '');
-  const [addressType, setAddressType] = useState<AddressPlaceType>('شقة');
-  const [streetName, setStreetName] = useState('');
-  const [buildingNumber, setBuildingNumber] = useState('');
-  const [floorNumber, setFloorNumber] = useState('');
-  const [apartmentNumber, setApartmentNumber] = useState('');
-  const [locationUrl, setLocationUrl] = useState('');
-  const [landmark, setLandmark] = useState('');
-  const [notes, setNotes] = useState('');
-  const [saveAddressForFuture, setSaveAddressForFuture] = useState(true);
-  const [geoStatus, setGeoStatus] = useState<string | null>(null);
-  const [isLocating, setIsLocating] = useState(false);
+import { normalizePhoneDigits } from '../../utils/phone';
+import {
+  appendOutOfStockPreferenceNote,
+  OUT_OF_STOCK_OPTIONS,
+  OutOfStockPreference,
+} from '../../utils/smartSearch';
+import {
+  clearSavedCustomerProfile,
+  CUSTOMER_PROFILE_STORAGE_KEY,
+  hasAnySavedCustomerData,
+  loadSavedCustomerProfile,
+  saveCustomerProfile,
+} from '../../utils/customerProfile';
 
 const CHECKOUT_IDEM_STORAGE_KEY = 'taba_active_checkout_idem_v1';
 
@@ -107,12 +77,63 @@ function rotateCheckoutIdemKey(): string {
   return fresh;
 }
 
-function toAsciiPhoneDigits(raw: string): string {
-  return raw
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-    .replace(/\s+/g, '');
+interface CartDrawerProps {
+  isOpen: boolean;
+  onClose: () => void;
+  onOpenTrackingWithOrder: (orderNumber: string, phone: string, trackingSecret?: string) => void;
 }
+
+export const CartDrawer: React.FC<CartDrawerProps> = ({
+  isOpen,
+  onClose,
+  onOpenTrackingWithOrder,
+}) => {
+  const {
+    cart,
+    products,
+    zones,
+    settings,
+    updateCartQty,
+    removeFromCart,
+    clearCart,
+    validateCouponAsync,
+    submitOrder,
+  } = useTaba();
+
+  const activeZones = useMemo(() => zones.filter((z) => z.isActive), [zones]);
+  const hoursStatus = getStoreBusinessHoursStatus(settings.businessHours);
+
+  const initialSavedProfile = useMemo(() => loadSavedCustomerProfile(), []);
+  const hasHydratedProfileRef = useRef(true);
+
+  const [customerName, setCustomerName] = useState(() => initialSavedProfile.customerName ?? '');
+  const [customerPhone, setCustomerPhone] = useState(() => initialSavedProfile.customerPhone ?? '');
+  const [zoneId, setZoneId] = useState<string>(() => {
+    const savedZone = initialSavedProfile.zoneId;
+    if (savedZone && activeZones.some((z) => z.id === savedZone)) return savedZone;
+    return activeZones[0]?.id ?? '';
+  });
+  const [addressType, setAddressType] = useState<AddressPlaceType>(
+    () => initialSavedProfile.addressType ?? 'شقة'
+  );
+  const [streetName, setStreetName] = useState(() => initialSavedProfile.streetName ?? '');
+  const [buildingNumber, setBuildingNumber] = useState(
+    () => initialSavedProfile.buildingNumber ?? ''
+  );
+  const [floorNumber, setFloorNumber] = useState(() => initialSavedProfile.floorNumber ?? '');
+  const [apartmentNumber, setApartmentNumber] = useState(
+    () => initialSavedProfile.apartmentNumber ?? ''
+  );
+  const [locationUrl, setLocationUrl] = useState(() => initialSavedProfile.locationUrl ?? '');
+  const [landmark, setLandmark] = useState(() => initialSavedProfile.landmark ?? '');
+  const [notes, setNotes] = useState(() => initialSavedProfile.notes ?? '');
+  const [outOfStockPref, setOutOfStockPref] = useState<OutOfStockPreference>(
+    () => initialSavedProfile.outOfStockPref ?? 'contact'
+  );
+  const [saveAddressForFuture, setSaveAddressForFuture] = useState(true);
+  const [profileClearedNotice, setProfileClearedNotice] = useState(false);
+  const [geoStatus, setGeoStatus] = useState<string | null>(null);
+  const [isLocating, setIsLocating] = useState(false);
 
   const [couponCode, setCouponCode] = useState('');
   const [couponChecking, setCouponChecking] = useState(false);
@@ -126,27 +147,126 @@ function toAsciiPhoneDigits(raw: string): string {
   const [codeCopied, setCodeCopied] = useState(false);
   const [secretCopied, setSecretCopied] = useState(false);
 
-  // Restore saved customer address if present
+  // Ensure zoneId always points to an active zone once Firestore zones load
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem(SAVED_ADDRESS_KEY);
-      if (raw) {
-        const saved = JSON.parse(raw);
-        if (saved.customerName) setCustomerName(saved.customerName);
-        if (saved.customerPhone) setCustomerPhone(saved.customerPhone);
-        if (saved.zoneId) setZoneId(saved.zoneId);
-        if (saved.addressType) setAddressType(saved.addressType);
-        if (saved.streetName) setStreetName(saved.streetName);
-        if (saved.buildingNumber) setBuildingNumber(saved.buildingNumber);
-        if (saved.floorNumber) setFloorNumber(saved.floorNumber);
-        if (saved.apartmentNumber) setApartmentNumber(saved.apartmentNumber);
-        if (saved.landmark) setLandmark(saved.landmark);
-        if (saved.locationUrl) setLocationUrl(saved.locationUrl);
+    if (activeZones.length === 0) return;
+    if (!zoneId || !activeZones.some((z) => z.id === zoneId)) {
+      const savedZone = loadSavedCustomerProfile().zoneId;
+      if (savedZone && activeZones.some((z) => z.id === savedZone)) {
+        setZoneId(savedZone);
+      } else {
+        setZoneId(activeZones[0].id);
       }
-    } catch {
-      // Ignore saved address errors
     }
-  }, []);
+  }, [activeZones, zoneId]);
+
+  // Auto-save customer details immediately (debounced) so leaving mid-checkout never loses info
+  useEffect(() => {
+    if (!hasHydratedProfileRef.current || !saveAddressForFuture) return;
+    const hasEnteredData = hasAnySavedCustomerData({
+      customerName,
+      customerPhone,
+      streetName,
+      buildingNumber,
+      floorNumber,
+      apartmentNumber,
+      landmark,
+      locationUrl,
+      notes,
+    });
+    if (!hasEnteredData && !hasAnySavedCustomerData(loadSavedCustomerProfile())) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      saveCustomerProfile({
+        customerName: customerName.trim() || undefined,
+        customerPhone: customerPhone.trim() || undefined,
+        zoneId: zoneId || undefined,
+        addressType,
+        streetName: streetName.trim() || undefined,
+        buildingNumber: buildingNumber.trim() || undefined,
+        floorNumber: floorNumber.trim() || undefined,
+        apartmentNumber: apartmentNumber.trim() || undefined,
+        landmark: landmark.trim() || undefined,
+        locationUrl: locationUrl.trim() || undefined,
+        notes: notes.trim() || undefined,
+        outOfStockPref,
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    saveAddressForFuture,
+    customerName,
+    customerPhone,
+    zoneId,
+    addressType,
+    streetName,
+    buildingNumber,
+    floorNumber,
+    apartmentNumber,
+    landmark,
+    locationUrl,
+    notes,
+    outOfStockPref,
+  ]);
+
+  // Re-sync name/phone when updated from another form (e.g. MissingProductModal / InfoHubModal) or tab
+  useEffect(() => {
+    if (!isOpen) return;
+    const saved = loadSavedCustomerProfile();
+    if (!customerName && saved.customerName) setCustomerName(saved.customerName);
+    if (!customerPhone && saved.customerPhone) setCustomerPhone(saved.customerPhone);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== CUSTOMER_PROFILE_STORAGE_KEY) return;
+      const saved = loadSavedCustomerProfile();
+      setCustomerName(saved.customerName ?? '');
+      setCustomerPhone(saved.customerPhone ?? '');
+      if (saved.zoneId && activeZones.some((z) => z.id === saved.zoneId)) setZoneId(saved.zoneId);
+      if (saved.addressType) setAddressType(saved.addressType);
+      setStreetName(saved.streetName ?? '');
+      setBuildingNumber(saved.buildingNumber ?? '');
+      setFloorNumber(saved.floorNumber ?? '');
+      setApartmentNumber(saved.apartmentNumber ?? '');
+      setLandmark(saved.landmark ?? '');
+      setLocationUrl(saved.locationUrl ?? '');
+      setNotes(saved.notes ?? '');
+      if (saved.outOfStockPref) setOutOfStockPref(saved.outOfStockPref);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [activeZones]);
+
+  const hasSavedInfo = hasAnySavedCustomerData({
+    customerName,
+    customerPhone,
+    streetName,
+    buildingNumber,
+    floorNumber,
+    apartmentNumber,
+    landmark,
+    locationUrl,
+    notes,
+  });
+
+  const handleClearSavedProfile = () => {
+    clearSavedCustomerProfile();
+    setCustomerName('');
+    setCustomerPhone('');
+    setStreetName('');
+    setBuildingNumber('');
+    setFloorNumber('');
+    setApartmentNumber('');
+    setLandmark('');
+    setLocationUrl('');
+    setNotes('');
+    setOutOfStockPref('contact');
+    setProfileClearedNotice(true);
+    window.setTimeout(() => setProfileClearedNotice(false), 2500);
+  };
 
   useEffect(() => {
     if (!isOpen) return;
@@ -234,7 +354,7 @@ function toAsciiPhoneDigits(raw: string): string {
     setIsSubmitting(true);
 
     try {
-      const normalizedPhone = toAsciiPhoneDigits(customerPhone);
+      const normalizedPhone = normalizePhoneDigits(customerPhone);
       const res = await submitOrder({
         customerName,
         customerPhone: normalizedPhone,
@@ -247,7 +367,7 @@ function toAsciiPhoneDigits(raw: string): string {
         locationUrl,
         detailedAddress: composedAddressPreview,
         landmark,
-        notes,
+        notes: appendOutOfStockPreferenceNote(notes, outOfStockPref),
         couponCode: couponCode.trim() || undefined,
         idempotencyKey,
       });
@@ -258,27 +378,25 @@ function toAsciiPhoneDigits(raw: string): string {
       }
 
       if (saveAddressForFuture) {
-        try {
-          localStorage.setItem(
-            SAVED_ADDRESS_KEY,
-            JSON.stringify({
-              customerName,
-              customerPhone: normalizedPhone,
-              zoneId: selectedZone?.id ?? '',
-              addressType,
-              streetName,
-              buildingNumber,
-              floorNumber,
-              apartmentNumber,
-              landmark,
-              locationUrl,
-            })
-          );
-        } catch {
-          // Ignore storage error
-        }
+        saveCustomerProfile({
+          customerName: customerName.trim(),
+          customerPhone: normalizedPhone,
+          zoneId: selectedZone?.id ?? '',
+          addressType,
+          streetName: streetName.trim(),
+          buildingNumber: buildingNumber.trim(),
+          floorNumber: floorNumber.trim(),
+          apartmentNumber: apartmentNumber.trim(),
+          landmark: landmark.trim(),
+          locationUrl: locationUrl.trim(),
+          notes: undefined,
+          outOfStockPref,
+        });
+      } else {
+        clearSavedCustomerProfile();
       }
 
+      setNotes('');
       setCompletedOrder(res.order);
       setCompletedTrackingSecret(res.trackingSecret ?? null);
       setIdempotencyKey(rotateCheckoutIdemKey());
@@ -945,19 +1063,41 @@ function toAsciiPhoneDigits(raw: string): string {
                     </div>
                   )}
 
-                  <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={saveAddressForFuture}
-                      onChange={(e) => setSaveAddressForFuture(e.target.checked)}
-                    />
-                    <span>حفظ بيانات هذا العنوان لطلباتي القادمة</span>
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveAddressForFuture}
+                        onChange={(e) => {
+                          const next = e.target.checked;
+                          setSaveAddressForFuture(next);
+                          if (!next) {
+                            clearSavedCustomerProfile();
+                          }
+                        }}
+                      />
+                      <span>حفظ السلة وبياناتي تلقائيًا على هذا الجهاز لطلباتي القادمة</span>
+                    </label>
+                    {hasSavedInfo && (
+                      <button
+                        type="button"
+                        onClick={handleClearSavedProfile}
+                        className="text-[11px] font-semibold text-[#DC2626] dark:text-rose-400 hover:underline cursor-pointer"
+                      >
+                        مسح بياناتي المحفوظة
+                      </button>
+                    )}
+                  </div>
+                  {profileClearedNotice && (
+                    <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      تم مسح بياناتك المحفوظة من هذا الجهاز.
+                    </p>
+                  )}
                 </div>
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    ملاحظات إضافية للتوصيل أو البدائل
+                    ملاحظات إضافية للتوصيل
                   </label>
                   <input
                     type="text"
@@ -968,9 +1108,40 @@ function toAsciiPhoneDigits(raw: string): string {
                   />
                 </div>
 
-                <div className="text-xs text-slate-600 dark:text-slate-300 flex items-center justify-between border-t border-slate-100 dark:border-[#29365a] pt-3">
-                  <span>طريقة الدفع:</span>
-                  <strong className="text-slate-900 dark:text-white">الدفع عند الاستلام</strong>
+                {/* Out-of-stock handling preference */}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    لو صنف خلصان أثناء التجهيز:
+                  </label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {OUT_OF_STOCK_OPTIONS.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setOutOfStockPref(opt.id)}
+                        className={`px-2 py-2 rounded-lg border text-[11px] sm:text-xs font-bold leading-snug transition-colors cursor-pointer ${
+                          outOfStockPref === opt.id
+                            ? 'border-[#1554b9] bg-blue-50 text-[#0b347e] dark:bg-blue-950/50 dark:text-blue-200 dark:border-blue-500'
+                            : 'border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] text-slate-600 dark:text-slate-300 hover:border-slate-300'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-2 border-t border-slate-100 dark:border-[#29365a] pt-3">
+                  <div className="text-xs text-slate-600 dark:text-slate-300 flex items-center justify-between">
+                    <span>طريقة الدفع:</span>
+                    <strong className="text-slate-900 dark:text-white">الدفع عند الاستلام</strong>
+                  </div>
+                  <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 px-3 py-2 text-[11px] sm:text-xs font-semibold text-emerald-900 dark:text-emerald-200 leading-relaxed flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-[#168b53] dark:text-emerald-400 shrink-0 mt-0.5" />
+                    <span>
+                      تُرسَل الفاتورة النهائية للتأكيد قبل خروج المندوب — لا يُلزمك الطلب إلا بعد موافقتك.
+                    </span>
+                  </div>
                 </div>
 
                 {errorMsg && (

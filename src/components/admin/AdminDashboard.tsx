@@ -172,7 +172,7 @@ export const AdminDashboard: React.FC = () => {
       { id: 'products', label: 'المنتجات والأقسام', icon: Package, allowed: isOwner || p.manageProducts, badge: 0 },
       {
         id: 'missing-requests',
-        label: 'منتجات ناقصة وتقييمات',
+        label: 'طلبات واقتراحات المنتجات',
         icon: SearchX,
         allowed: isOwner || p.manageProducts || p.manageOrders || p.manageReviews,
         badge: missingAndFeedbackBadge,
@@ -469,7 +469,7 @@ export const AdminDashboard: React.FC = () => {
           {resolvedSection === 'missing-requests' && (
             <AdminMissingAndFeedback
               onAddProductFromMissing={(req) => {
-                setPrefillMissingRequest(req);
+                setPrefillMissingRequest({ ...req });
                 setActiveSection('products');
               }}
             />

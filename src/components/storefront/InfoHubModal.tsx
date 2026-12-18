@@ -25,6 +25,8 @@ import {
   buildGeneralWhatsAppUrl,
   getStoreBusinessHoursStatus,
 } from '../../utils/whatsapp';
+import { normalizePhoneDigits } from '../../utils/phone';
+import { loadSavedCustomerProfile, saveCustomerProfile } from '../../utils/customerProfile';
 
 export type InfoHubTab = 'about' | 'faq' | 'returns' | 'privacy' | 'complaints';
 
@@ -56,8 +58,8 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
   // Complaint state
   const [type, setType] = useState<'شكوى' | 'مقترح'>('مقترح');
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
+  const [name, setName] = useState(() => loadSavedCustomerProfile().customerName ?? '');
+  const [phone, setPhone] = useState(() => loadSavedCustomerProfile().customerPhone ?? '');
   const [orderNum, setOrderNum] = useState('');
   const [message, setMessage] = useState('');
   const [sent, setSent] = useState(false);
@@ -65,8 +67,10 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
   // Return/Exchange request state
   const [returnsSubTab, setReturnsSubTab] = useState<'submit' | 'track'>('submit');
   const [retOrderNumber, setRetOrderNumber] = useState(prefillOrderNumber);
-  const [retName, setRetName] = useState('');
-  const [retPhone, setRetPhone] = useState(prefillPhone);
+  const [retName, setRetName] = useState(() => loadSavedCustomerProfile().customerName ?? '');
+  const [retPhone, setRetPhone] = useState(
+    () => prefillPhone || loadSavedCustomerProfile().customerPhone || ''
+  );
   const [retType, setRetType] = useState<'استبدال' | 'استرجاع'>('استبدال');
   const [retReason, setRetReason] = useState('');
   const [retItems, setRetItems] = useState<ReturnedProductEntry[]>([
@@ -77,13 +81,18 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
   // Return tracking state
   const [trackCodeOrOrder, setTrackCodeOrOrder] = useState(prefillOrderNumber);
-  const [trackPhone, setTrackPhone] = useState(prefillPhone);
+  const [trackPhone, setTrackPhone] = useState(
+    () => prefillPhone || loadSavedCustomerProfile().customerPhone || ''
+  );
   const [trackSearched, setTrackSearched] = useState(false);
   const [isTrackingReturn, setIsTrackingReturn] = useState(false);
+  const [submittingComplaint, setSubmittingComplaint] = useState(false);
+  const [submittingReturn, setSubmittingReturn] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen) {
+      const saved = loadSavedCustomerProfile();
       setActiveTab(initialTab);
       setSent(false);
       setSubmittedReturn(null);
@@ -95,6 +104,16 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
       if (prefillPhone) {
         setRetPhone(prefillPhone);
         setTrackPhone(prefillPhone);
+      } else if (saved.customerPhone) {
+        setRetPhone((prev) => prev || saved.customerPhone || '');
+        setTrackPhone((prev) => prev || saved.customerPhone || '');
+      }
+      if (saved.customerName) {
+        setName((prev) => prev || saved.customerName || '');
+        setRetName((prev) => prev || saved.customerName || '');
+      }
+      if (saved.customerPhone) {
+        setPhone((prev) => prev || saved.customerPhone || '');
       }
     }
   }, [isOpen, initialTab, prefillOrderNumber, prefillPhone]);
@@ -112,30 +131,43 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
 
   const handleComplaintSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingComplaint) return;
     setFormError(null);
-    const cleanPhone = phone.replace(/[^0-9+]/g, '');
-    if (name.trim().length < 2 || cleanPhone.length < 8 || message.trim().length < 3) {
+    const cleanName = name.trim();
+    const cleanPhone = normalizePhoneDigits(phone, true);
+    const cleanMsg = message.trim();
+    if (cleanName.length < 2 || cleanPhone.length < 8 || cleanMsg.length < 3) {
       setFormError('يرجى إدخال الاسم، رقم هاتف صحيح (8 أرقام على الأقل)، وتفاصيل الرسالة.');
       return;
     }
+    if (cleanName.length > 120) {
+      setFormError('الاسم طويل جدًا (الحد الأقصى 120 حرفًا).');
+      return;
+    }
+    if (cleanMsg.length > 1000) {
+      setFormError('نص الرسالة طويل جدًا (الحد الأقصى 1000 حرف).');
+      return;
+    }
+    setSubmittingComplaint(true);
     submitComplaint({
       type,
-      customerName: name,
+      customerName: cleanName,
       customerPhone: cleanPhone,
       orderNumber: orderNum,
-      message,
+      message: cleanMsg,
     });
-    setName('');
-    setPhone('');
+    saveCustomerProfile({ customerName: cleanName, customerPhone: cleanPhone });
     setOrderNum('');
     setMessage('');
     setSent(true);
+    window.setTimeout(() => setSubmittingComplaint(false), 1200);
   };
 
   const handleReturnSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingReturn) return;
     setFormError(null);
-    const cleanPhone = retPhone.replace(/[^0-9]/g, '');
+    const cleanPhone = normalizePhoneDigits(retPhone);
     if (cleanPhone.length < 10 || cleanPhone.length > 15) {
       setFormError('يرجى إدخال رقم هاتف صحيح مكون من 10 إلى 15 رقمًا.');
       return;
@@ -153,28 +185,41 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
       .filter((it) => it.productName.length > 0)
       .slice(0, 20);
 
+    const cleanRetName = retName.trim();
+    const cleanReason = retReason.trim();
     if (
       !retOrderNumber.trim() ||
-      retName.trim().length < 2 ||
+      cleanRetName.length < 2 ||
       validItems.length === 0 ||
-      retReason.trim().length < 3
+      cleanReason.length < 3
     ) {
       setFormError('يرجى استكمال رقم الطلب واسم العميل وسبب الاستبدال/المرتجع وإضافة منتج واحد على الأقل.');
       return;
     }
+    if (cleanRetName.length > 120) {
+      setFormError('اسم العميل طويل جدًا (الحد الأقصى 120 حرفًا).');
+      return;
+    }
+    if (cleanReason.length > 600) {
+      setFormError('سبب الاستبدال/المرتجع طويل جدًا (الحد الأقصى 600 حرف).');
+      return;
+    }
 
+    setSubmittingReturn(true);
     const created = submitReturnRequest({
       orderNumber: retOrderNumber,
-      customerName: retName,
+      customerName: cleanRetName,
       customerPhone: cleanPhone,
       productName: validItems.map((it) => `${it.productName} (×${it.quantity})`).join('، '),
       returnedItems: validItems,
       requestType: retType,
-      reason: retReason,
+      reason: cleanReason,
     });
+    saveCustomerProfile({ customerName: cleanRetName, customerPhone: cleanPhone });
     setRetItems([{ productName: '', quantity: 1, condition: 'سليم بغلافه' }]);
     setRetReason('');
     setSubmittedReturn(created);
+    window.setTimeout(() => setSubmittingReturn(false), 1200);
   };
 
   const handleCopyRetCode = async (code: string) => {
@@ -633,9 +678,10 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                         )}
                         <button
                           type="submit"
-                          className="px-5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-bold cursor-pointer"
+                          disabled={submittingReturn}
+                          className="px-5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-xs sm:text-sm font-bold cursor-pointer"
                         >
-                          إرسال طلب الاستبدال / المرتجع
+                          {submittingReturn ? 'جاري الإرسال...' : 'إرسال طلب الاستبدال / المرتجع'}
                         </button>
                       </>
                     )}
@@ -647,7 +693,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     onSubmit={async (e) => {
                       e.preventDefault();
                       setIsTrackingReturn(true);
-                      await fetchReturnTracking(trackCodeOrOrder, trackPhone);
+                      await fetchReturnTracking(trackCodeOrOrder, normalizePhoneDigits(trackPhone));
                       setIsTrackingReturn(false);
                       setTrackSearched(true);
                     }}
@@ -805,6 +851,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     <input
                       type="text"
                       required
+                      maxLength={120}
                       value={name}
                       onChange={(e) => setName(e.target.value)}
                       placeholder="الاسم الكامل *"
@@ -829,6 +876,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   <textarea
                     rows={4}
                     required
+                    maxLength={1000}
                     value={message}
                     onChange={(e) => setMessage(e.target.value)}
                     placeholder="اكتب تفاصيل الشكوى أو المقترح..."
@@ -841,9 +889,10 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   )}
                   <button
                     type="submit"
-                    className="px-6 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-bold cursor-pointer"
+                    disabled={submittingComplaint}
+                    className="px-6 py-2.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-60 text-white text-sm font-bold cursor-pointer"
                   >
-                    إرسال للإدارة
+                    {submittingComplaint ? 'جاري الإرسال...' : 'إرسال للإدارة'}
                   </button>
                 </>
               )}

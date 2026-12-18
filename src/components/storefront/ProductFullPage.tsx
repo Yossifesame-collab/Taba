@@ -26,6 +26,7 @@ import {
   getStoreBusinessHoursStatus,
 } from '../../utils/whatsapp';
 import { ProductVisual } from '../ProductVisual';
+import { normalizePhoneDigits } from '../../utils/phone';
 
 interface ProductFullPageProps {
   product: Product;
@@ -78,6 +79,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
   const [rating, setRating] = useState(5);
   const [comment, setComment] = useState('');
   const [reviewSubmitted, setReviewSubmitted] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
 
   const [alertName, setAlertName] = useState('');
   const [alertPhone, setAlertPhone] = useState('');
@@ -211,12 +213,22 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
 
   const handleReviewSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!reviewerName.trim() || !comment.trim()) return;
+    setReviewError(null);
+    const cleanName = reviewerName.trim();
+    const cleanComment = comment.trim();
+    if (cleanName.length < 2 || cleanName.length > 100) {
+      setReviewError('يرجى كتابة اسمك بشكل صحيح (من 2 إلى 100 حرف).');
+      return;
+    }
+    if (cleanComment.length < 2 || cleanComment.length > 600) {
+      setReviewError('يجب أن يكون التقييم بين حرفين و600 حرف.');
+      return;
+    }
     submitProductReview({
       productId: product.id,
-      customerName: reviewerName,
+      customerName: cleanName,
       rating,
-      comment,
+      comment: cleanComment,
     });
     setReviewerName('');
     setComment('');
@@ -234,7 +246,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
         productId: product.id,
         productName: product.name,
         customerName: alertName,
-        customerPhone: alertPhone,
+        customerPhone: normalizePhoneDigits(alertPhone),
       });
       if (res.ok) {
         setAlertFeedback({
@@ -887,11 +899,20 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                 <textarea
                   rows={3}
                   required
+                  maxLength={600}
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
                   placeholder="اكتب رأيك في جودة المنتج..."
                   className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 focus:border-[#1D4ED8] focus:outline-none"
                 />
+                {reviewError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg bg-red-50 border border-red-200 px-3 py-2 text-xs font-semibold text-[#DC2626]"
+                  >
+                    {reviewError}
+                  </div>
+                )}
                 <button
                   type="submit"
                   className="w-full py-2.5 rounded-full bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"

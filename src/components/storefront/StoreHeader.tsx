@@ -36,6 +36,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
+import { scoreCategorySearch, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 import { ProductVisual } from '../ProductVisual';
 import { InfoHubTab } from './InfoHubModal';
@@ -50,6 +51,7 @@ interface StoreHeaderProps {
   onShowOffersFilter?: () => void;
   onOpenOffersPage?: () => void;
   onOpenMissingProduct?: (prefillQuery?: string) => void;
+  onGoToMissingProductSection?: () => void;
   onOpenGuideVideo?: () => void;
   onOpenSiteFeedback?: () => void;
   onShowAllResults?: () => void;
@@ -71,6 +73,7 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
   onShowOffersFilter,
   onOpenOffersPage,
   onOpenMissingProduct,
+  onGoToMissingProductSection,
   onOpenGuideVideo,
   onOpenSiteFeedback,
   onShowAllResults,
@@ -110,7 +113,7 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
   const visibleProducts = useMemo(() => products.filter((p) => p.isVisible), [products]);
 
   const { matchedCategories, matchedProducts, totalMatchedProducts } = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim();
     const sortedCats = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
 
     if (!q) {
@@ -124,11 +127,21 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
       };
     }
 
-    const cats = sortedCats.filter((c) => c.name.toLowerCase().includes(q));
-    const prods = visibleProducts.filter((p) => {
-      const catName = categories.find((c) => c.id === p.categoryId)?.name ?? '';
-      return `${p.name} ${p.shortDescription} ${catName}`.toLowerCase().includes(q);
-    });
+    const cats = sortedCats
+      .map((c) => ({ cat: c, score: scoreCategorySearch(c.name, q) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || a.cat.name.localeCompare(b.cat.name, 'ar'))
+      .map((entry) => entry.cat);
+
+    const catNameMap = new Map(categories.map((c) => [c.id, c.name]));
+    const prods = visibleProducts
+      .map((p) => ({
+        product: p,
+        score: scoreSmartProductSearch(p, q, catNameMap.get(p.categoryId) ?? ''),
+      }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score || a.product.name.localeCompare(b.product.name, 'ar'))
+      .map((entry) => entry.product);
 
     return {
       matchedCategories: cats,
@@ -753,17 +766,21 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
             <div className="pt-4 pb-1 text-xs font-extrabold text-[#1554b9] dark:text-blue-400">
               أدوات مساعدة للعميل
             </div>
-            {onOpenMissingProduct && (
+            {(onGoToMissingProductSection || onOpenMissingProduct) && (
               <button
                 type="button"
                 onClick={() => {
                   setDrawerOpen(false);
-                  onOpenMissingProduct('');
+                  if (onGoToMissingProductSection) {
+                    onGoToMissingProductSection();
+                  } else {
+                    onOpenMissingProduct?.('');
+                  }
                 }}
                 className="text-right py-2 px-2 border-b border-slate-100 dark:border-slate-800 text-sm font-bold text-[#d9273e] flex items-center gap-2 cursor-pointer"
               >
                 <SearchX className="w-4 h-4 shrink-0" />
-                <span>مش لاقي المنتج؟ اطلبه أو اقترحه</span>
+                <span>طلب أو اقتراح منتج</span>
               </button>
             )}
             {onOpenGuideVideo && (

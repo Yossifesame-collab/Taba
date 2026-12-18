@@ -20,6 +20,11 @@ import { useTaba } from '../../context/TabaContext';
 import { INITIAL_BANNERS, INITIAL_SETTINGS } from '../../data/tabaSeed';
 import { Banner, BannerDisplayMode, SiteThemePreset } from '../../types/taba';
 import { uploadImageWithFallback } from '../../utils/imageProcessor';
+import {
+  clampBannerDurationSec,
+  MAX_BANNER_DURATION_SEC,
+  MIN_BANNER_DURATION_SEC,
+} from '../../utils/productCategory';
 import { BrandLogo } from '../BrandLogo';
 import { SPLASH_SEEN_KEY } from '../storefront/SplashOverlay';
 
@@ -58,6 +63,13 @@ const COLOR_PRESETS: Array<{
     primarySwatch: 'bg-[#0b347e]',
     accentSwatch: 'bg-[#b81f33]',
   },
+  {
+    id: 'black-white',
+    label: 'أبيض وأسود كلاسيك',
+    desc: 'تصميم هادئ وعصري بالأسود والأبيض فقط',
+    primarySwatch: 'bg-neutral-950',
+    accentSwatch: 'bg-white border border-slate-300',
+  },
 ];
 
 export const AdminHomepage: React.FC = () => {
@@ -83,6 +95,10 @@ export const AdminHomepage: React.FC = () => {
   const sortedCategories = [...categories].sort((a, b) => a.sortOrder - b.sortOrder);
   const [editingBanner, setEditingBanner] = useState<Banner | null>(null);
   const [showNewBannerForm, setShowNewBannerForm] = useState(false);
+  const [durationDrafts, setDurationDrafts] = useState<Record<string, number>>({});
+  const [busyBannerId, setBusyBannerId] = useState<string | null>(null);
+  const [confirmDeleteBannerId, setConfirmDeleteBannerId] = useState<string | null>(null);
+  const [bannerFeedback, setBannerFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // New Banner Form state
   const [newTitle, setNewTitle] = useState('');
@@ -108,34 +124,87 @@ export const AdminHomepage: React.FC = () => {
     setEditingBanner({ ...editingBanner, imageUrl: res.url });
   };
 
-  const handleSaveBanner = (e: React.FormEvent) => {
+  const handleSaveBanner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingBanner) return;
-    saveBanner(editingBanner);
-    setEditingBanner(null);
+    setBusyBannerId(editingBanner.id);
+    setBannerFeedback(null);
+    const safeBanner: Banner = {
+      ...editingBanner,
+      slideDurationSec: clampBannerDurationSec(editingBanner.slideDurationSec, 5),
+    };
+    try {
+      const res = await saveBanner(safeBanner);
+      if (!res.ok) {
+        setBannerFeedback({ ok: false, text: res.error ?? 'تعذر حفظ تعديلات البانر.' });
+        return;
+      }
+      setDurationDrafts((prev) => ({ ...prev, [safeBanner.id]: safeBanner.slideDurationSec }));
+      setBannerFeedback({
+        ok: true,
+        text: `تم حفظ البانر «${safeBanner.title}» بمدة ظهور ${safeBanner.slideDurationSec} ثانية.`,
+      });
+      setEditingBanner(null);
+    } finally {
+      setBusyBannerId(null);
+    }
   };
 
-  const handleAddBanner = (e: React.FormEvent) => {
+  const handleQuickDurationSave = async (banner: Banner) => {
+    const nextSec = clampBannerDurationSec(
+      durationDrafts[banner.id] ?? banner.slideDurationSec,
+      5
+    );
+    setBusyBannerId(banner.id);
+    setBannerFeedback(null);
+    try {
+      const res = await saveBanner({ ...banner, slideDurationSec: nextSec });
+      if (!res.ok) {
+        setBannerFeedback({ ok: false, text: res.error ?? 'تعذر تحديث مدة البانر.' });
+        return;
+      }
+      setDurationDrafts((prev) => ({ ...prev, [banner.id]: nextSec }));
+      setBannerFeedback({
+        ok: true,
+        text: `تم تحديث مدة ظهور بانر «${banner.title}» إلى ${nextSec} ثوانٍ بنجاح.`,
+      });
+    } finally {
+      setBusyBannerId(null);
+    }
+  };
+
+  const handleAddBanner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
+    setBannerFeedback(null);
     const nowIso = new Date().toISOString();
     const expiryIso = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString();
-    addBanner({
+    const safeDuration = clampBannerDurationSec(newDuration, 5);
+    const res = await addBanner({
       title: newTitle.trim(),
       subtitle: newSubtitle.trim(),
       badgeText: newBadge.trim() || undefined,
       ctaText: newCta.trim() || 'تسوق الآن',
       targetCategoryId: newTargetCat || undefined,
-      slideDurationSec: newDuration,
+      slideDurationSec: safeDuration,
       isOfferBanner: newIsOffer,
       offerStartsAt: newIsOffer ? nowIso : undefined,
       offerExpiresAt: newIsOffer ? expiryIso : undefined,
       isActive: true,
       themeTone: newTone,
     });
+    if (!res.ok) {
+      setBannerFeedback({ ok: false, text: res.error ?? 'تعذر إضافة البانر.' });
+      return;
+    }
+    setBannerFeedback({
+      ok: true,
+      text: `تمت إضافة البانر «${newTitle.trim()}» بمدة ظهور ${safeDuration} ثوانٍ.`,
+    });
     setNewTitle('');
     setNewSubtitle('');
     setNewBadge('');
+    setNewDuration(5);
     setShowNewBannerForm(false);
   };
 
@@ -262,7 +331,7 @@ export const AdminHomepage: React.FC = () => {
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               {COLOR_PRESETS.map((preset) => {
                 const active = settings.theme.colorPreset === preset.id;
                 return (
@@ -1159,15 +1228,20 @@ export const AdminHomepage: React.FC = () => {
                     </option>
                   ))}
                 </select>
-                <input
-                  type="number"
-                  min={3}
-                  max={20}
-                  value={newDuration}
-                  onChange={(e) => setNewDuration(Number(e.target.value) || 5)}
-                  placeholder="مدة ظهور الشريحة (ثوانٍ)"
-                  className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm tabular-nums"
-                />
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    مدة ظهور البانر (بالثواني: {MIN_BANNER_DURATION_SEC}–{MAX_BANNER_DURATION_SEC})
+                  </label>
+                  <input
+                    type="number"
+                    min={MIN_BANNER_DURATION_SEC}
+                    max={MAX_BANNER_DURATION_SEC}
+                    value={newDuration}
+                    onChange={(e) => setNewDuration(Number(e.target.value))}
+                    placeholder="مثال: 5"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm tabular-nums"
+                  />
+                </div>
               </div>
               <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
                 <input
@@ -1186,6 +1260,19 @@ export const AdminHomepage: React.FC = () => {
                 </button>
               </div>
             </form>
+          )}
+
+          {bannerFeedback && (
+            <div
+              role="status"
+              className={`rounded-lg border px-3 py-2 text-xs font-semibold ${
+                bannerFeedback.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-[#DC2626]'
+              }`}
+            >
+              {bannerFeedback.text}
+            </div>
           )}
 
           <div className="space-y-3">
@@ -1228,6 +1315,39 @@ export const AdminHomepage: React.FC = () => {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {/* Inline quick duration edit (1..60 seconds) */}
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 py-1">
+                    <label
+                      htmlFor={`dur-${b.id}`}
+                      className="text-[11px] font-semibold text-slate-600 whitespace-nowrap"
+                    >
+                      المدة:
+                    </label>
+                    <input
+                      id={`dur-${b.id}`}
+                      type="number"
+                      min={MIN_BANNER_DURATION_SEC}
+                      max={MAX_BANNER_DURATION_SEC}
+                      value={durationDrafts[b.id] ?? b.slideDurationSec}
+                      onChange={(e) =>
+                        setDurationDrafts((prev) => ({
+                          ...prev,
+                          [b.id]: Number(e.target.value),
+                        }))
+                      }
+                      aria-label={`مدة ظهور بانر ${b.title} بالثواني`}
+                      className="w-12 rounded border border-slate-200 bg-white px-1.5 py-0.5 text-xs tabular-nums text-center"
+                    />
+                    <span className="text-[11px] text-slate-500">ث</span>
+                    <button
+                      type="button"
+                      disabled={busyBannerId === b.id}
+                      onClick={() => void handleQuickDurationSave(b)}
+                      className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      حفظ
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => moveBanner(b.id, 'up')}
@@ -1263,16 +1383,54 @@ export const AdminHomepage: React.FC = () => {
                   >
                     تعديل
                   </button>
-                  {sortedBanners.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => deleteBanner(b.id)}
-                      aria-label="حذف البانر"
-                      className="p-2 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  )}
+                  {sortedBanners.length > 1 &&
+                    (confirmDeleteBannerId === b.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          disabled={busyBannerId === b.id}
+                          onClick={async () => {
+                            setBusyBannerId(b.id);
+                            try {
+                              const res = await deleteBanner(b.id);
+                              if (!res.ok) {
+                                setBannerFeedback({
+                                  ok: false,
+                                  text: res.error ?? 'تعذر حذف البانر.',
+                                });
+                              } else {
+                                setBannerFeedback({
+                                  ok: true,
+                                  text: `تم حذف البانر «${b.title}».`,
+                                });
+                              }
+                            } finally {
+                              setBusyBannerId(null);
+                              setConfirmDeleteBannerId(null);
+                            }
+                          }}
+                          className="px-2 py-1 rounded bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          تأكيد
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteBannerId(null)}
+                          className="px-2 py-1 rounded border border-slate-200 text-slate-600 text-[11px] cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteBannerId(b.id)}
+                        aria-label="حذف البانر"
+                        className="p-2 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    ))}
                 </div>
               </div>
             ))}
@@ -1366,17 +1524,17 @@ export const AdminHomepage: React.FC = () => {
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    مدة ظهور الشريحة (بالثواني)
+                    مدة ظهور الشريحة (بالثواني: {MIN_BANNER_DURATION_SEC}–{MAX_BANNER_DURATION_SEC})
                   </label>
                   <input
                     type="number"
-                    min={3}
-                    max={20}
+                    min={MIN_BANNER_DURATION_SEC}
+                    max={MAX_BANNER_DURATION_SEC}
                     value={editingBanner.slideDurationSec}
                     onChange={(e) =>
                       setEditingBanner({
                         ...editingBanner,
-                        slideDurationSec: Number(e.target.value) || 5,
+                        slideDurationSec: Number(e.target.value),
                       })
                     }
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm tabular-nums"

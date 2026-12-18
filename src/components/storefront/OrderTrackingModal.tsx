@@ -17,6 +17,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { OrderStatus } from '../../types/taba';
 import { buildOrderTotalInquiryWhatsAppUrl } from '../../utils/whatsapp';
+import { normalizePhoneDigits } from '../../utils/phone';
+import { loadSavedCustomerProfile } from '../../utils/customerProfile';
 
 interface OrderTrackingModalProps {
   isOpen: boolean;
@@ -60,7 +62,9 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
 
   const [tab, setTab] = useState<'track' | 'history'>('track');
   const [orderNumber, setOrderNumber] = useState(initialOrderNumber);
-  const [phone, setPhone] = useState(initialPhone);
+  const [phone, setPhone] = useState(
+    () => initialPhone || loadSavedCustomerProfile().customerPhone || ''
+  );
   const [trackingSecretInput, setTrackingSecretInput] = useState(initialTrackingSecret);
   const [searchTriggered, setSearchTriggered] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
@@ -97,7 +101,13 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
   }, [initialOrderNumber, initialPhone, initialTrackingSecret]);
 
   useEffect(() => {
-    const cleanPhone = phone.replace(/[^0-9]/g, '');
+    if (!isOpen || initialPhone) return;
+    const savedPhone = loadSavedCustomerProfile().customerPhone;
+    if (savedPhone) setPhone((prev) => prev || savedPhone);
+  }, [isOpen, initialPhone]);
+
+  useEffect(() => {
+    const cleanPhone = normalizePhoneDigits(phone);
     if (tab === 'history' && /^01[0125][0-9]{8}$/.test(cleanPhone)) {
       setIsLoadingHistory(true);
       void fetchOrdersByPhone(cleanPhone).finally(() => setIsLoadingHistory(false));
@@ -145,7 +155,7 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
     setIsSearching(true);
     await fetchOrderTracking(
       orderNumber,
-      phone,
+      normalizePhoneDigits(phone),
       trackingSecretInput.trim() || undefined
     );
     setIsSearching(false);

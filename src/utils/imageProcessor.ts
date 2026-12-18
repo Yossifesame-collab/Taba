@@ -149,6 +149,24 @@ export async function compressImageAdaptive(
   return latest;
 }
 
+const STORAGE_CIRCUIT_BREAKER_MS = 10 * 60 * 1000;
+let storageUnavailableUntil = 0;
+
+export function shouldTripStorageCircuitBreaker(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code ?? '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/object-not-found' ||
+    code === 'storage/retry-limit-exceeded' ||
+    code === 'storage/unauthorized' ||
+    code === 'storage/unauthenticated' ||
+    msg.includes('storage upload timeout') ||
+    msg.includes('bucket') ||
+    msg.includes('404')
+  );
+}
+
 export async function uploadImageWithFallback(
   file: File,
   folder: 'products' | 'banners' | 'branding' | 'missing_requests'
@@ -156,39 +174,7 @@ export async function uploadImageWithFallback(
   const maxWidth = folder === 'banners' ? 1400 : folder === 'branding' ? 720 : 960;
   const primary = await compressImageToWebP(file, maxWidth, 0.84);
 
-  const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  const ext = primary.format === 'webp' ? 'webp' : 'jpg';
-  const objectRef = ref(storage, `${folder}/${uniqueId}.${ext}`);
-
-  try {
-    const uploadTask = uploadBytes(objectRef, primary.blob, {
-      contentType: primary.blob.type || `image/${ext}`,
-      cacheControl: 'public,max-age=31536000',
-    });
-
-    await Promise.race([
-      uploadTask,
-      new Promise<never>((_, reject) =>
-        window.setTimeout(() => reject(new Error('Storage upload timeout')), 12000)
-      ),
-    ]);
-
-    const downloadUrl = await getDownloadURL(objectRef);
-    return {
-      url: downloadUrl,
-      storageMode: 'firebase-storage',
-      compressedBytes: primary.compressedBytes,
-      savedPercent: primary.savedPercent,
-      format: primary.format,
-    };
-  } catch (err) {
-    console.warn(`Firebase Storage upload unavailable for ${folder}, using compact Firestore fallback:`, err);
-    recordAppError({
-      source: 'storage',
-      code: (err as { code?: string })?.code || 'storage_fallback',
-      messageAr: `تعذر الرفع إلى Firebase Storage للمجلد (${folder}) — تم الحفظ البديل المضغوط`,
-      details: err instanceof Error ? err.message : String(err),
-    });
+  const buildCompactFallback = async (): Promise<UploadedImageResult> => {
     const adaptive =
       primary.dataUrl.length <= 280000
         ? primary
@@ -201,6 +187,55 @@ export async function uploadImageWithFallback(
       savedPercent: adaptive.savedPercent,
       format: adaptive.format,
     };
+  };
+
+  // Avoid repeatedly waiting for a timeout when Storage bucket is unprovisioned (e.g. Spark 404).
+  if (Date.now() < storageUnavailableUntil) {
+    return buildCompactFallback();
+  }
+
+  const uniqueId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const ext = primary.format === 'webp' ? 'webp' : 'jpg';
+  const objectRef = ref(storage, `${folder}/${uniqueId}.${ext}`);
+
+  let timeoutId: number | undefined;
+  try {
+    const uploadTask = uploadBytes(objectRef, primary.blob, {
+      contentType: primary.blob.type || `image/${ext}`,
+      cacheControl: 'public,max-age=31536000',
+    });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timeoutId = window.setTimeout(() => reject(new Error('Storage upload timeout')), 12000);
+    });
+
+    await Promise.race([uploadTask, timeoutPromise]);
+
+    const downloadUrl = await getDownloadURL(objectRef);
+    storageUnavailableUntil = 0;
+    return {
+      url: downloadUrl,
+      storageMode: 'firebase-storage',
+      compressedBytes: primary.compressedBytes,
+      savedPercent: primary.savedPercent,
+      format: primary.format,
+    };
+  } catch (err) {
+    if (shouldTripStorageCircuitBreaker(err)) {
+      storageUnavailableUntil = Date.now() + STORAGE_CIRCUIT_BREAKER_MS;
+    }
+    console.warn(`Firebase Storage upload unavailable for ${folder}, using compact Firestore fallback:`, err);
+    recordAppError({
+      source: 'storage',
+      code: (err as { code?: string })?.code || 'storage_fallback',
+      messageAr: `تعذر الرفع إلى Firebase Storage للمجلد (${folder}) — تم الحفظ البديل المضغوط`,
+      details: err instanceof Error ? err.message : String(err),
+    });
+    return buildCompactFallback();
+  } finally {
+    if (timeoutId !== undefined) {
+      window.clearTimeout(timeoutId);
+    }
   }
 }
 

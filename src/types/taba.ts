@@ -410,7 +410,12 @@ export interface SocialLinks {
   googleMapsUrl: string;
 }
 
-export type SiteThemePreset = 'royal-blue' | 'deep-navy' | 'ocean-blue' | 'crimson-blue';
+export type SiteThemePreset =
+  | 'royal-blue'
+  | 'deep-navy'
+  | 'ocean-blue'
+  | 'crimson-blue'
+  | 'black-white';
 
 export type BannerDisplayMode = 'carousel-only' | 'single-banner' | 'three-blocks';
 

@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight, Sparkles } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Banner } from '../../types/taba';
+import { clampBannerDurationSec } from '../../utils/productCategory';
 
 interface BannerCarouselProps {
   onBannerAction: (banner: Banner) => void;
@@ -57,7 +58,7 @@ export const BannerCarousel: React.FC<BannerCarouselProps> = ({ onBannerAction }
 
   useEffect(() => {
     if (mainSlides.length <= 1 || !currentMain) return;
-    const durationMs = Math.max(3, currentMain.slideDurationSec || 5) * 1000;
+    const durationMs = clampBannerDurationSec(currentMain.slideDurationSec, 5) * 1000;
     const timer = window.setTimeout(() => {
       setActiveIndex((prev) => (prev + 1) % mainSlides.length);
     }, durationMs);

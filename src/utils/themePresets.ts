@@ -67,6 +67,19 @@ const PRESET_MAP: Record<
       'bg-gradient-to-b from-[#faf6f8] via-[#f4f7fc] to-white dark:from-[#120e1a] dark:via-[#0d1424] dark:to-[#111a2e]',
     splashGradient: 'bg-[radial-gradient(circle_at_50%_30%,#2a6bdc,#7f1628_80%)]',
   },
+  'black-white': {
+    headerBg: 'bg-neutral-950',
+    topStripBg: 'bg-neutral-800',
+    footerBg: 'bg-gradient-to-br from-neutral-950 to-neutral-800',
+    primaryBtn:
+      'bg-neutral-950 hover:bg-neutral-800 text-white dark:bg-white dark:hover:bg-neutral-200 dark:text-neutral-950',
+    primaryText: 'text-neutral-900 dark:text-neutral-100',
+    accentBg: 'bg-neutral-900 dark:bg-white',
+    sectionBorder: 'border-neutral-900 dark:border-neutral-300',
+    pageBg:
+      'bg-gradient-to-b from-white via-neutral-50 to-white dark:from-[#0a0a0a] dark:via-[#111111] dark:to-[#171717]',
+    splashGradient: 'bg-[radial-gradient(circle_at_50%_30%,#3f3f46,#09090b_72%)]',
+  },
 };
 
 export function resolveSiteTheme(theme: SiteThemeConfig): ResolvedThemeClasses {

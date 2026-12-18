@@ -1,29 +1,47 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, ImagePlus, MessageCircle, PackagePlus, SearchX, Upload, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ImagePlus,
+  MessageCircle,
+  PackagePlus,
+  SearchX,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { MissingProductMode } from '../../types/taba';
 import { uploadImageWithFallback } from '../../utils/imageProcessor';
+import {
+  MISSING_PRODUCT_LIMITS,
+  MISSING_PRODUCT_MODE_LABELS,
+  buildMissingProductNotes,
+} from '../../utils/missingProduct';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
+import { normalizePhoneDigits } from '../../utils/phone';
+import { loadSavedCustomerProfile, saveCustomerProfile } from '../../utils/customerProfile';
 
 interface MissingProductModalProps {
   isOpen: boolean;
   initialQuery?: string;
+  initialMode?: MissingProductMode;
   onClose: () => void;
 }
 
 export const MissingProductModal: React.FC<MissingProductModalProps> = ({
   isOpen,
   initialQuery = '',
+  initialMode = 'both',
   onClose,
 }) => {
   const { submitMissingProductRequest, settings } = useTaba();
 
-  const [mode, setMode] = useState<MissingProductMode>('both');
+  const [mode, setMode] = useState<MissingProductMode>(initialMode);
   const [productName, setProductName] = useState(initialQuery);
-  const [unitOrSize, setUnitOrSize] = useState('');
-  const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
+  const [description, setDescription] = useState('');
+  const [customerName, setCustomerName] = useState(() => loadSavedCustomerProfile().customerName ?? '');
+  const [customerPhone, setCustomerPhone] = useState(() => loadSavedCustomerProfile().customerPhone ?? '');
   const [notes, setNotes] = useState('');
   const [imageUrl, setImageUrl] = useState<string | undefined>(undefined);
   const [uploadingImage, setUploadingImage] = useState(false);
@@ -32,23 +50,37 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
   const [submittedSuccess, setSubmittedSuccess] = useState(false);
 
   useEffect(() => {
-    if (isOpen && initialQuery) {
-      setProductName(initialQuery);
-    }
-  }, [isOpen, initialQuery]);
+    if (!isOpen) return;
+    const saved = loadSavedCustomerProfile();
+    setMode(initialMode);
+    setProductName(initialQuery || '');
+    setDescription('');
+    setNotes('');
+    setImageUrl(undefined);
+    setErrorMsg(null);
+    setSubmittedSuccess(false);
+    if (!customerName && saved.customerName) setCustomerName(saved.customerName);
+    if (!customerPhone && saved.customerPhone) setCustomerPhone(saved.customerPhone);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, initialQuery, initialMode]);
 
   useEffect(() => {
     if (!isOpen) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') handleResetAndClose();
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [isOpen, onClose]);
+  });
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!file.type.startsWith('image/')) {
+      setErrorMsg('يرجى اختيار ملف صورة صالح (JPG / PNG / WebP).');
+      e.target.value = '';
+      return;
+    }
     setUploadingImage(true);
     setErrorMsg(null);
     try {
@@ -58,29 +90,66 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
       setErrorMsg('تعذر تجهيز الصورة، يمكنك إرسال الطلب بدون صورة أو اختيار صورة أخرى.');
     } finally {
       setUploadingImage(false);
+      e.target.value = '';
     }
   };
 
+  const combinedNotesPreview = buildMissingProductNotes(description, notes);
+  const rawCombinedLength =
+    (description.trim() ? description.trim().length : 0) +
+    (notes.trim() ? notes.trim().length : 0) +
+    (description.trim() && notes.trim() ? 18 : 0);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || uploadingImage) return;
     setErrorMsg(null);
+
+    const cleanName = productName.trim();
+    if (cleanName.length < MISSING_PRODUCT_LIMITS.nameMin) {
+      setErrorMsg('يرجى كتابة اسم المنتج المطلوب بشكل واضح (حرفين على الأقل).');
+      return;
+    }
+    const phoneDigits = normalizePhoneDigits(customerPhone);
+    if (mode !== 'suggest_only' && !/^01[0125][0-9]{8}$/.test(phoneDigits)) {
+      setErrorMsg('يرجى إدخال رقم هاتف مصري صحيح (11 رقمًا يبدأ بـ 01) لنتواصل معك عند توفر الطلب.');
+      return;
+    }
+    if (phoneDigits && !/^[0-9]{10,15}$/.test(phoneDigits)) {
+      setErrorMsg('رقم الهاتف غير صالح، يرجى إدخال رقم صحيح من 10 إلى 15 رقمًا.');
+      return;
+    }
+    if (rawCombinedLength > MISSING_PRODUCT_LIMITS.notesMax) {
+      setErrorMsg(
+        `الوصف والملاحظات الإضافية أطول من الحد المسموح (${MISSING_PRODUCT_LIMITS.notesMax} حرفًا).`
+      );
+      return;
+    }
+
     setSubmitting(true);
     try {
       const res = await submitMissingProductRequest({
-        productName,
+        productName: cleanName,
         mode,
-        unitOrSize,
-        customerName,
-        customerPhone,
-        notes,
+        unitOrSize: description.trim().slice(0, MISSING_PRODUCT_LIMITS.unitMax) || undefined,
+        customerName: customerName.trim() || undefined,
+        customerPhone: phoneDigits || undefined,
+        notes: combinedNotesPreview,
         imageUrl,
       });
       if (!res.ok) {
         setErrorMsg(res.error ?? 'تعذر إرسال الطلب حاليًا');
         return;
       }
+      if (customerName.trim() || phoneDigits) {
+        saveCustomerProfile({
+          ...(customerName.trim() ? { customerName: customerName.trim() } : {}),
+          ...(phoneDigits ? { customerPhone: phoneDigits } : {}),
+        });
+      }
       setSubmittedSuccess(true);
+    } catch {
+      setErrorMsg('حدث خطأ غير متوقع أثناء الإرسال، يرجى المحاولة مرة أخرى.');
     } finally {
       setSubmitting(false);
     }
@@ -90,7 +159,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
     setSubmittedSuccess(false);
     setErrorMsg(null);
     setProductName('');
-    setUnitOrSize('');
+    setDescription('');
     setNotes('');
     setImageUrl(undefined);
     onClose();
@@ -99,18 +168,18 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
   const modeOptions: Array<{ id: MissingProductMode; title: string; desc: string }> = [
     {
       id: 'order_only',
-      title: 'طلب هذا المنتج الآن',
+      title: 'طلب منتج من معرض طابا',
       desc: 'نطلبه لك من المعرض أو نوفره ونبلغك على هاتفك فورًا',
     },
     {
       id: 'suggest_only',
-      title: 'اقتراح إضافته للموقع',
-      desc: 'اقتراح لإدراج الصنف ضمن منتجات الموقع مستقبلًا',
+      title: 'اقتراح إضافة منتج للموقع',
+      desc: 'اقتراح لمراجعته من الإدارة وإدراجه ضمن الموقع لاحقًا',
     },
     {
       id: 'both',
-      title: 'الطلب والتوفير + الإضافة للموقع',
-      desc: 'نطلبه لك الآن ونضيفه للمتجر لتسهيل طلبه دائمًا',
+      title: 'طلب من المعرض + اقتراح للموقع',
+      desc: 'نطلبه لك الآن ونراجعه لإضافته للموقع لتسهيل طلبه دائمًا',
     },
   ];
 
@@ -126,7 +195,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
           className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
           role="dialog"
           aria-modal="true"
-          aria-label="مش لاقي المنتج؟"
+          aria-label="مش لاقي المنتج اللي بتدور عليه؟"
           onClick={handleResetAndClose}
         >
           <motion.div
@@ -148,7 +217,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                     مش لاقي المنتج اللي بتدور عليه؟
                   </h2>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    اطلبه مباشرة من معرض طابا أو اقترح إضافته على الموقع — ممكن يكون موجودًا بالمحل بالفعل
+                    اطلبه مباشرة من معرض طابا أو اقترح إضافته على الموقع - ممكن يكون موجودًا بالمحل بالفعل.
                   </p>
                 </div>
               </div>
@@ -172,12 +241,12 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                     تم استلام طلبك بنجاح!
                   </h3>
                   <p className="text-sm text-slate-600 dark:text-slate-300 max-w-md mx-auto leading-relaxed">
-                    وصل طلب «{productName}» إلى فريق إدارة معرض طابا، وسيتم مراجعته والرد عليك أو إضافته للموقع في أقرب وقت.
+                    وصل طلب «{productName}» ({MISSING_PRODUCT_MODE_LABELS[mode]}) إلى فريق إدارة معرض طابا، وسيتم مراجعته والتواصل معك في أقرب وقت.
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                     <a
                       href={buildGeneralWhatsAppUrl(
-                        `مرحبًا معرض طابا، أرسلت طلب منتج غير موجود بالموقع: ${productName}${unitOrSize ? ` (${unitOrSize})` : ''}. أرجو المتابعة.`,
+                        `مرحبًا معرض طابا، أرسلت (${MISSING_PRODUCT_MODE_LABELS[mode]}): ${productName}${description ? ` — ${description}` : ''}. أرجو المتابعة.`,
                         settings.whatsappNumber,
                         settings.businessHours
                       )}
@@ -198,7 +267,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                   </div>
                 </div>
               ) : (
-                <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+                <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>
                   {/* Mode Selector */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-2">
@@ -209,7 +278,10 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                         <button
                           key={opt.id}
                           type="button"
-                          onClick={() => setMode(opt.id)}
+                          onClick={() => {
+                            setMode(opt.id);
+                            setErrorMsg(null);
+                          }}
                           className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
                             mode === opt.id
                               ? 'border-[#1554b9] bg-blue-50/70 dark:bg-blue-950/40 ring-1 ring-[#1554b9]'
@@ -228,13 +300,14 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                        اسم المنتج أو الوصف *
+                        اسم المنتج *
                       </label>
                       <input
                         type="text"
                         required
+                        maxLength={MISSING_PRODUCT_LIMITS.nameMax}
                         value={productName}
                         onChange={(e) => setProductName(e.target.value)}
                         placeholder="مثال: برسيل جل 3 لتر أو حافظات طعام زجاج"
@@ -242,57 +315,71 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                       />
                     </div>
 
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                        الحجم / النوع / الماركة (اختياري)
+                        وصف أو تفاصيل إضافية (اختياري)
                       </label>
                       <input
                         type="text"
-                        value={unitOrSize}
-                        onChange={(e) => setUnitOrSize(e.target.value)}
-                        placeholder="مثال: عبوة 2 لتر / رائحة اللافندر"
+                        maxLength={250}
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                        placeholder="مثال: الماركة، الحجم 2 لتر، الرائحة أو اللون المفضل..."
                         className="w-full rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
                       />
                     </div>
 
                     <div>
                       <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                        الاسم {mode === 'suggest_only' ? '(اختياري)' : '*'}
-                      </label>
-                      <input
-                        type="text"
-                        required={mode !== 'suggest_only'}
-                        value={customerName}
-                        onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder="اسمك الكريم"
-                        className="w-full rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                        رقم الهاتف (واتساب) {mode === 'suggest_only' ? '(اختياري)' : '*'}
+                        رقم هاتف العميل (واتساب) {mode === 'suggest_only' ? '(اختياري)' : '*'}
                       </label>
                       <input
                         type="tel"
                         required={mode !== 'suggest_only'}
+                        inputMode="tel"
                         value={customerPhone}
                         onChange={(e) => setCustomerPhone(e.target.value)}
                         placeholder="010xxxxxxxx"
                         className="w-full rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] px-3 py-2.5 text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                       />
                     </div>
+
+                    <div>
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                        اسم العميل (اختياري)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={MISSING_PRODUCT_LIMITS.customerNameMax}
+                        value={customerName}
+                        onChange={(e) => setCustomerName(e.target.value)}
+                        placeholder="اسمك الكريم"
+                        className="w-full rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                      />
+                    </div>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                      ملاحظات أو مواصفات إضافية
-                    </label>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                        ملاحظات إضافية (اختياري)
+                      </label>
+                      <span
+                        className={`text-[11px] tabular-nums ${
+                          rawCombinedLength > MISSING_PRODUCT_LIMITS.notesMax
+                            ? 'text-[#DC2626] font-bold'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {rawCombinedLength}/{MISSING_PRODUCT_LIMITS.notesMax}
+                      </span>
+                    </div>
                     <textarea
                       rows={3}
+                      maxLength={MISSING_PRODUCT_LIMITS.notesMax}
                       value={notes}
                       onChange={(e) => setNotes(e.target.value)}
-                      placeholder="اكتب الكمية المطلوبة أو أي تفاصيل إضافية عن المنتج..."
+                      placeholder="اكتب الكمية المطلوبة أو أي ملاحظات تساعد فريق معرض طابا..."
                       className="w-full rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
                     />
                   </div>
@@ -303,7 +390,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                       <ImagePlus className="w-5 h-5 text-[#1554b9] shrink-0" />
                       <div>
                         <div className="text-xs font-bold text-slate-800 dark:text-white">
-                          إرفاق صورة للمنتج (اختياري)
+                          صورة المنتج (اختيارية)
                         </div>
                         <div className="text-[11px] text-slate-500">
                           يساعدنا إرفاق صورة على توفير نفس المنتج المطلوب بدقة
@@ -312,18 +399,31 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                     </div>
                     <div className="flex items-center gap-2">
                       {imageUrl && (
-                        <img
-                          src={imageUrl}
-                          alt="معاينة"
-                          className="w-12 h-12 rounded-lg object-contain border border-slate-200 bg-white"
-                        />
+                        <>
+                          <img
+                            src={imageUrl}
+                            alt="معاينة"
+                            className="w-12 h-12 rounded-lg object-contain border border-slate-200 bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setImageUrl(undefined)}
+                            aria-label="إزالة الصورة"
+                            className="p-2 rounded-lg border border-red-200 text-[#DC2626] hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                       <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 dark:bg-[#1a2542] hover:bg-slate-200 text-xs font-bold cursor-pointer">
                         <Upload className="w-3.5 h-3.5" />
-                        <span>{uploadingImage ? 'جاري التحميل...' : imageUrl ? 'تغيير الصورة' : 'رفع صورة'}</span>
+                        <span>
+                          {uploadingImage ? 'جاري التحميل...' : imageUrl ? 'تغيير الصورة' : 'رفع صورة'}
+                        </span>
                         <input
                           type="file"
                           accept="image/*"
+                          disabled={uploadingImage || submitting}
                           onChange={handlePhotoUpload}
                           className="hidden"
                         />
@@ -332,7 +432,10 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                   </div>
 
                   {errorMsg && (
-                    <div className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs font-bold text-[#DC2626]">
+                    <div
+                      role="alert"
+                      className="rounded-lg bg-red-50 border border-red-200 p-3 text-xs font-bold text-[#DC2626]"
+                    >
                       {errorMsg}
                     </div>
                   )}
@@ -340,7 +443,7 @@ export const MissingProductModal: React.FC<MissingProductModalProps> = ({
                   <button
                     type="submit"
                     disabled={submitting || uploadingImage}
-                    className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#1554b9] hover:bg-[#0b347e] disabled:opacity-60 text-white text-sm font-extrabold cursor-pointer transition-colors"
+                    className="w-full inline-flex items-center justify-center gap-2 py-3 rounded-xl bg-[#1554b9] hover:bg-[#0b347e] disabled:opacity-60 text-white text-sm font-extrabold cursor-pointer transition-colors disabled:cursor-not-allowed"
                   >
                     <PackagePlus className="w-4 h-4" />
                     <span>{submitting ? 'جاري الإرسال...' : 'إرسال الطلب / الاقتراح للمعرض'}</span>

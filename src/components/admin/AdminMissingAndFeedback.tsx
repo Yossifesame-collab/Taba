@@ -9,9 +9,15 @@ import {
   SearchX,
   Star,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
-import { MissingProductRequest, MissingProductStatus } from '../../types/taba';
+import {
+  MissingProductMode,
+  MissingProductRequest,
+  MissingProductStatus,
+} from '../../types/taba';
+import { MISSING_PRODUCT_MODE_LABELS } from '../../utils/missingProduct';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 
 interface AdminMissingAndFeedbackProps {
@@ -39,12 +45,27 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
     updateStockAlertStatus,
     products,
     settings,
+    currentStaff,
   } = useTaba();
+
+  const canManageProducts = Boolean(
+    currentStaff && (currentStaff.role === 'owner' || currentStaff.permissions.manageProducts)
+  );
+  const canManageRequests = Boolean(
+    currentStaff &&
+      (currentStaff.role === 'owner' ||
+        currentStaff.permissions.manageProducts ||
+        currentStaff.permissions.manageOrders)
+  );
 
   const [tab, setTab] = useState<'missing' | 'feedback' | 'restock'>('missing');
   const [statusFilter, setStatusFilter] = useState<'all' | MissingProductStatus>('all');
+  const [modeFilter, setModeFilter] = useState<'all' | MissingProductMode>('all');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [feedbackNotes, setFeedbackNotes] = useState<Record<string, string>>({});
+  const [busyReqId, setBusyReqId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [reqFeedback, setReqFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   // Analytics: most frequently requested missing products grouped by normalizedName
   const topMissingDemand = useMemo(() => {
@@ -76,9 +97,35 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
   }, [missingProductRequests]);
 
   const filteredMissing = useMemo(() => {
-    if (statusFilter === 'all') return missingProductRequests;
-    return missingProductRequests.filter((r) => r.status === statusFilter);
-  }, [missingProductRequests, statusFilter]);
+    return missingProductRequests.filter((r) => {
+      if (statusFilter !== 'all' && r.status !== statusFilter) return false;
+      if (modeFilter !== 'all' && r.mode !== modeFilter) return false;
+      return true;
+    });
+  }, [missingProductRequests, statusFilter, modeFilter]);
+
+  const handleStatusUpdate = async (
+    req: MissingProductRequest,
+    nextStatus: MissingProductStatus,
+    note?: string
+  ) => {
+    if (!canManageRequests || busyReqId) return;
+    setBusyReqId(req.id);
+    setReqFeedback(null);
+    try {
+      const res = await updateMissingProductStatus(req.id, nextStatus, note);
+      if (!res.ok) {
+        setReqFeedback({ ok: false, text: res.error ?? 'تعذر تحديث حالة الطلب.' });
+      } else {
+        setReqFeedback({
+          ok: true,
+          text: `تم تحديث طلب «${req.productName}» إلى حالة: ${nextStatus}.`,
+        });
+      }
+    } finally {
+      setBusyReqId(null);
+    }
+  };
 
   const feedbackStats = useMemo(() => {
     if (siteFeedback.length === 0) {
@@ -103,11 +150,9 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-xl font-bold text-slate-900">
-            المنتجات الناقصة وتقييمات الموقع وتنبيهات التوفر
-          </h2>
+          <h2 className="text-xl font-bold text-slate-900">طلبات واقتراحات المنتجات</h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            متابعة الأصناف المطلوبة غير الموجودة وإضافتها بضغطة واحدة، ومراجعة آراء العملاء وتنبيههم عند التوفر.
+            مراجعة طلبات العملاء واقتراحاتهم، قبول أو رفض الاقتراح، وتجهيز بيانات المنتج يدويًا قبل نشره — وتنبيهات التوفر وتقييمات الموقع.
           </p>
         </div>
 
@@ -122,7 +167,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
             }`}
           >
             <SearchX className="w-4 h-4" />
-            <span>طلبات المنتجات الناقصة</span>
+            <span>طلبات واقتراحات المنتجات</span>
             {pendingMissingCount > 0 && (
               <span className="px-1.5 py-0.5 rounded-full bg-[#DC2626] text-white text-[10px] tabular-nums">
                 {pendingMissingCount}
@@ -193,22 +238,49 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
             </div>
           )}
 
+          {reqFeedback && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-2.5 text-xs font-bold ${
+                reqFeedback.ok
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-[#DC2626]'
+              }`}
+            >
+              {reqFeedback.text}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs font-bold text-slate-600">
-              إجمالي الطلبات: <span className="tabular-nums">{filteredMissing.length}</span>
+              إجمالي الطلبات والاقتراحات: <span className="tabular-nums">{filteredMissing.length}</span>
             </div>
-            <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | MissingProductStatus)}
-              className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold"
-            >
-              <option value="all">جميع الحالات</option>
-              {MISSING_STATUS_OPTIONS.map((st) => (
-                <option key={st} value={st}>
-                  {st}
-                </option>
-              ))}
-            </select>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="تصفية حسب نوع الطلب"
+                value={modeFilter}
+                onChange={(e) => setModeFilter(e.target.value as 'all' | MissingProductMode)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold"
+              >
+                <option value="all">جميع الأنواع</option>
+                <option value="order_only">{MISSING_PRODUCT_MODE_LABELS.order_only}</option>
+                <option value="suggest_only">{MISSING_PRODUCT_MODE_LABELS.suggest_only}</option>
+                <option value="both">{MISSING_PRODUCT_MODE_LABELS.both}</option>
+              </select>
+              <select
+                aria-label="تصفية حسب الحالة"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value as 'all' | MissingProductStatus)}
+                className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold"
+              >
+                <option value="all">جميع الحالات</option>
+                {MISSING_STATUS_OPTIONS.map((st) => (
+                  <option key={st} value={st}>
+                    {st}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           {filteredMissing.length === 0 ? (
@@ -244,11 +316,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
                             </span>
                           )}
                           <span className="px-2 py-0.5 rounded-full bg-blue-50 text-[#1D4ED8] text-[11px] font-bold">
-                            {req.mode === 'order_only'
-                              ? 'طلب الآن من المحل'
-                              : req.mode === 'suggest_only'
-                              ? 'اقتراح إضافة للموقع'
-                              : 'طلب فوري + إضافة للموقع'}
+                            {MISSING_PRODUCT_MODE_LABELS[req.mode]}
                           </span>
                         </div>
                         <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2">
@@ -275,14 +343,32 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {onAddProductFromMissing && (
+                      {onAddProductFromMissing && canManageProducts && (
                         <button
                           type="button"
                           onClick={() => onAddProductFromMissing(req)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-bold cursor-pointer"
                         >
                           <PackagePlus className="w-3.5 h-3.5" />
-                          <span>إضافة المنتج للموقع الآن</span>
+                          <span>قبول وتجهيز المنتج</span>
+                        </button>
+                      )}
+
+                      {canManageRequests && req.status !== 'مرفوض' && (
+                        <button
+                          type="button"
+                          disabled={busyReqId === req.id}
+                          onClick={() =>
+                            void handleStatusUpdate(
+                              req,
+                              'مرفوض',
+                              replyDrafts[req.id] ?? req.adminReply ?? 'تم رفض الاقتراح بعد المراجعة.'
+                            )
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 disabled:opacity-60 text-[#DC2626] text-xs font-bold cursor-pointer"
+                        >
+                          <XCircle className="w-3.5 h-3.5" />
+                          <span>رفض</span>
                         </button>
                       )}
 
@@ -302,60 +388,99 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
                         </a>
                       )}
 
-                      <button
-                        type="button"
-                        onClick={() => void deleteMissingProductRequest(req.id)}
-                        aria-label="حذف الطلب"
-                        className="p-1.5 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      {canManageRequests &&
+                        (confirmDeleteId === req.id ? (
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={busyReqId === req.id}
+                              onClick={async () => {
+                                setBusyReqId(req.id);
+                                try {
+                                  await deleteMissingProductRequest(req.id);
+                                  setReqFeedback({
+                                    ok: true,
+                                    text: `تم حذف طلب «${req.productName}».`,
+                                  });
+                                } finally {
+                                  setBusyReqId(null);
+                                  setConfirmDeleteId(null);
+                                }
+                              }}
+                              className="px-2 py-1 rounded-lg bg-[#DC2626] hover:bg-red-700 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              تأكيد الحذف
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-bold cursor-pointer"
+                            >
+                              إلغاء
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busyReqId === req.id}
+                            onClick={() => setConfirmDeleteId(req.id)}
+                            aria-label="حذف الطلب"
+                            className="p-1.5 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] disabled:opacity-60 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        ))}
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
-                    <select
-                      value={req.status}
-                      onChange={(e) =>
-                        void updateMissingProductStatus(
-                          req.id,
-                          e.target.value as MissingProductStatus,
-                          replyDrafts[req.id] ?? req.adminReply
-                        )
-                      }
-                      className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold"
-                    >
-                      {MISSING_STATUS_OPTIONS.map((st) => (
-                        <option key={st} value={st}>
-                          {st}
-                        </option>
-                      ))}
-                    </select>
+                  {canManageRequests && (
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                      <select
+                        disabled={busyReqId === req.id}
+                        value={req.status}
+                        onChange={(e) =>
+                          void handleStatusUpdate(
+                            req,
+                            e.target.value as MissingProductStatus,
+                            replyDrafts[req.id] ?? req.adminReply
+                          )
+                        }
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-bold disabled:opacity-60"
+                      >
+                        {MISSING_STATUS_OPTIONS.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
 
-                    <input
-                      type="text"
-                      value={replyDrafts[req.id] ?? req.adminReply ?? ''}
-                      onChange={(e) =>
-                        setReplyDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))
-                      }
-                      placeholder="ملاحظة الإدارة (مثال: تم توفيره في فرع القناطر بسعر ...)"
-                      className="flex-1 min-w-[200px] rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
-                    />
+                      <input
+                        type="text"
+                        maxLength={600}
+                        value={replyDrafts[req.id] ?? req.adminReply ?? ''}
+                        onChange={(e) =>
+                          setReplyDrafts((prev) => ({ ...prev, [req.id]: e.target.value }))
+                        }
+                        placeholder="ملاحظة الإدارة (مثال: تم توفيره في فرع القناطر أو سبب الرفض)"
+                        className="flex-1 min-w-[200px] rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
+                      />
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void updateMissingProductStatus(
-                          req.id,
-                          req.status,
-                          replyDrafts[req.id] ?? req.adminReply ?? ''
-                        )
-                      }
-                      className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer"
-                    >
-                      حفظ الملاحظة
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        disabled={busyReqId === req.id}
+                        onClick={() =>
+                          void handleStatusUpdate(
+                            req,
+                            req.status,
+                            replyDrafts[req.id] ?? req.adminReply ?? ''
+                          )
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                      >
+                        {busyReqId === req.id ? 'جاري الحفظ...' : 'حفظ الملاحظة'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

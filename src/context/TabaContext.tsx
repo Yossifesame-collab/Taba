@@ -102,6 +102,16 @@ import {
   verifyBackupPayload,
 } from '../utils/catalogMigration';
 import { recordAppError } from '../utils/errorMonitor';
+import {
+  computeMissingProductFingerprint,
+  validateMissingProductPayload,
+} from '../utils/missingProduct';
+import { normalizePhoneDigits } from '../utils/phone';
+import {
+  clampBannerDurationSec,
+  countProductsInCategory,
+  isValidCategoryId,
+} from '../utils/productCategory';
 
 const CART_STORAGE_KEY = 'taba_cart_v1';
 const FAV_STORAGE_KEY = 'taba_favorites_v1';
@@ -750,13 +760,6 @@ function saveOrderStatusSnapshot(orderNumber: string, status: OrderStatus) {
   }
 }
 
-function normalizePhoneDigits(raw: string): string {
-  return raw
-    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
-    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
-    .replace(/\s+/g, '');
-}
-
 const SUBMITTED_IDEM_STORAGE_KEY = 'taba_submitted_idem_v1';
 const ORDER_SUBMIT_LOCK_KEY = 'taba_order_submit_lock_v1';
 
@@ -793,14 +796,34 @@ function saveSubmittedIdemEntry(entry: SubmittedIdemEntry): void {
   }
 }
 
-function normalizeMissingProductName(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[أإآ]/g, 'ا')
-    .replace(/ة/g, 'ه')
-    .replace(/ى/g, 'ي')
-    .replace(/\s+/g, ' ');
+const RECENT_MISSING_REQ_KEY = 'taba_missing_req_recent_v1';
+const MISSING_REQ_COOLDOWN_MS = 2 * 60 * 1000;
+
+function hasRecentMissingSubmission(fingerprint: string): boolean {
+  try {
+    const raw = localStorage.getItem(RECENT_MISSING_REQ_KEY);
+    if (!raw) return false;
+    const list = JSON.parse(raw) as Array<{ fp: string; at: number }>;
+    const now = Date.now();
+    return Array.isArray(list) && list.some((e) => e.fp === fingerprint && now - e.at < MISSING_REQ_COOLDOWN_MS);
+  } catch {
+    return false;
+  }
+}
+
+function recordRecentMissingSubmission(fingerprint: string): void {
+  try {
+    const raw = localStorage.getItem(RECENT_MISSING_REQ_KEY);
+    const list = raw ? (JSON.parse(raw) as Array<{ fp: string; at: number }>) : [];
+    const now = Date.now();
+    const fresh = (Array.isArray(list) ? list : []).filter((e) => now - e.at < MISSING_REQ_COOLDOWN_MS);
+    localStorage.setItem(
+      RECENT_MISSING_REQ_KEY,
+      JSON.stringify([{ fp: fingerprint, at: now }, ...fresh].slice(0, 20))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function buildTrackingPayload(order: Order) {
@@ -952,6 +975,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       )
   );
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+  const inFlightMissingKeysRef = useRef<Set<string>>(new Set());
+  const inFlightMiscKeysRef = useRef<Set<string>>(new Set());
   const isBootstrappingOwnerRef = useRef(false);
   const isSelfDeletingRef = useRef(false);
   const hasUpgraded18To19Ref = useRef(false);
@@ -3650,22 +3675,38 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     comment: string;
   }) => {
     const prod = products.find((p) => p.id === payload.productId);
-    if (!prod) return;
-    const reviewId = `rev-${Date.now()}`;
+    const cleanName = payload.customerName.trim().slice(0, 100);
+    const cleanComment = payload.comment.trim().slice(0, 600);
+    if (!prod || cleanName.length < 2 || cleanComment.length < 2) return;
+    const dedupKey = `rev|${prod.id}|${cleanName.toLowerCase()}|${cleanComment.toLowerCase()}`;
+    if (inFlightMiscKeysRef.current.has(dedupKey)) return;
+    inFlightMiscKeysRef.current.add(dedupKey);
+    const reviewId = `rev-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     const review = stripUndefined({
       id: reviewId,
       productId: prod.id,
-      productName: prod.name,
-      customerName: payload.customerName.trim(),
-      rating: payload.rating,
-      comment: payload.comment.trim(),
+      productName: prod.name.slice(0, 160),
+      customerName: cleanName,
+      rating: Math.max(1, Math.min(5, Math.round(payload.rating))),
+      comment: cleanComment,
       status: 'pending' as const,
       createdAt: new Date().toISOString(),
       serverCreatedAt: serverTimestamp(),
     });
-    void setDoc(doc(db, 'reviews', reviewId), review).catch((err) =>
-      handleFirestoreError(err, OperationType.CREATE, `reviews/${reviewId}`)
-    );
+    void setDoc(doc(db, 'reviews', reviewId), review)
+      .catch((err) => {
+        const classified = classifyFirebaseError(err);
+        console.warn('submitProductReview failed:', err);
+        recordAppError({
+          source: 'firestore',
+          code: classified.code,
+          messageAr: 'تعذر حفظ تقييم المنتج (قد يكون الاتصال منقطعًا)',
+          details: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        window.setTimeout(() => inFlightMiscKeysRef.current.delete(dedupKey), 3000);
+      });
   };
 
   const submitComplaint = (payload: {
@@ -3675,21 +3716,39 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     orderNumber?: string;
     message: string;
   }) => {
-    const id = `comp-${Date.now()}`;
+    const cleanName = payload.customerName.trim().slice(0, 120);
+    const cleanPhone = normalizePhoneDigits(payload.customerPhone, true);
+    const cleanMessage = payload.message.trim().slice(0, 1000);
+    if (cleanName.length < 2 || cleanPhone.length < 8 || cleanMessage.length < 3) return;
+    const dedupKey = `comp|${payload.type}|${cleanPhone}|${cleanMessage.toLowerCase()}`;
+    if (inFlightMiscKeysRef.current.has(dedupKey)) return;
+    inFlightMiscKeysRef.current.add(dedupKey);
+    const id = `comp-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     const entry = stripUndefined({
       id,
       type: payload.type,
-      customerName: payload.customerName.trim(),
-      customerPhone: payload.customerPhone.trim(),
-      orderNumber: payload.orderNumber?.trim() || undefined,
-      message: payload.message.trim(),
+      customerName: cleanName,
+      customerPhone: cleanPhone,
+      orderNumber: payload.orderNumber?.trim().slice(0, 60) || undefined,
+      message: cleanMessage,
       status: 'جديد' as const,
       createdAt: new Date().toISOString(),
       serverCreatedAt: serverTimestamp(),
     });
-    void setDoc(doc(db, 'complaints', id), entry).catch((err) =>
-      handleFirestoreError(err, OperationType.CREATE, `complaints/${id}`)
-    );
+    void setDoc(doc(db, 'complaints', id), entry)
+      .catch((err) => {
+        const classified = classifyFirebaseError(err);
+        console.warn('submitComplaint failed:', err);
+        recordAppError({
+          source: 'firestore',
+          code: classified.code,
+          messageAr: 'تعذر حفظ الشكوى أو المقترح في قاعدة البيانات',
+          details: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        window.setTimeout(() => inFlightMiscKeysRef.current.delete(dedupKey), 3000);
+      });
   };
 
   const submitReturnRequest = (payload: {
@@ -3717,18 +3776,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       cleanItems.map((it) => `${it.productName} (×${it.quantity})`).join('، ');
 
     const codeNum = `${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 89)}`;
-    const phoneClean = payload.customerPhone.replace(/[^0-9]/g, '');
-    const id = `ret-${Date.now()}`;
+    const phoneClean = normalizePhoneDigits(payload.customerPhone);
+    const id = `ret-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     const entry: ReturnRequest = {
       id,
       returnCode: `RET-${codeNum}`,
-      orderNumber: payload.orderNumber.trim().toUpperCase(),
-      customerName: payload.customerName.trim(),
+      orderNumber: payload.orderNumber.trim().toUpperCase().slice(0, 60),
+      customerName: payload.customerName.trim().slice(0, 120),
       customerPhone: phoneClean,
-      productName: summaryProductName,
+      productName: summaryProductName.slice(0, 300),
       returnedItems: cleanItems,
       requestType: payload.requestType,
-      reason: payload.reason.trim(),
+      reason: payload.reason.trim().slice(0, 600),
       status: 'جديد',
       createdAt: new Date().toISOString(),
     };
@@ -3743,8 +3802,15 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         );
         batch.set(doc(db, 'return_tracking', trackingKey), buildReturnTrackingPayload(entry));
         await batch.commit();
-      } catch (error) {
-        handleFirestoreError(error, OperationType.WRITE, `return_requests/${id}`);
+      } catch (err) {
+        const classified = classifyFirebaseError(err);
+        console.warn('submitReturnRequest failed:', err);
+        recordAppError({
+          source: 'firestore',
+          code: classified.code,
+          messageAr: 'تعذر حفظ طلب الاستبدال أو الاسترجاع في قاعدة البيانات',
+          details: err instanceof Error ? err.message : String(err),
+        });
       }
     })();
 
@@ -3754,7 +3820,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const fetchReturnTracking = async (codeOrOrder: string, phone: string): Promise<ReturnRequest[]> => {
     const q = codeOrOrder.trim().toUpperCase();
-    const ph = phone.replace(/[^0-9]/g, '');
+    const ph = normalizePhoneDigits(phone);
     if (!q || !ph) return [];
     const key = `${q}_${ph}`;
     try {
@@ -4203,6 +4269,15 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: false, error: mediaCheck.error };
     }
 
+    const cleanCategoryId = (product.categoryId ?? '').trim();
+    if (!isValidCategoryId(cleanCategoryId, categories)) {
+      return {
+        ok: false,
+        error:
+          'القسم المختار غير موجود أو تم تحديث الأقسام. يرجى إعادة اختيار القسم الصحيح ثم الحفظ مرة أخرى.',
+      };
+    }
+
     const existing = product.id ? products.find((p) => p.id === product.id) : undefined;
     const id = existing?.id ?? `prod-${Date.now()}`;
     const offerStart =
@@ -4235,6 +4310,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const fullProd: Product = stripUndefined({
       ...product,
       id,
+      categoryId: cleanCategoryId,
       internalPrice: showOnStore ? realInternalPrice : 0,
       unitOrSize: product.unitOrSize?.trim() || undefined,
       details: product.details?.trim() || undefined,
@@ -4337,31 +4413,36 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     notes: string;
     imageUrl?: string;
   }): Promise<{ ok: boolean; error?: string }> => {
-    const cleanName = payload.productName.trim();
-    if (cleanName.length < 2) {
-      return { ok: false, error: 'يرجى كتابة اسم المنتج المطلوب بشكل واضح' };
+    const checked = validateMissingProductPayload(payload);
+    if (!checked.ok) {
+      return { ok: false, error: checked.error };
     }
-    const phoneClean = (payload.customerPhone || '').replace(/[^0-9]/g, '');
-    if (payload.mode !== 'suggest_only' && !/^01[0125][0-9]{8}$/.test(phoneClean)) {
+
+    const fingerprint = computeMissingProductFingerprint(
+      checked.normalizedName,
+      payload.mode,
+      checked.phoneClean
+    );
+    if (inFlightMissingKeysRef.current.has(fingerprint)) {
+      return { ok: false, error: 'جاري إرسال هذا الطلب حاليًا، يرجى الانتظار لحظات...' };
+    }
+    if (hasRecentMissingSubmission(fingerprint)) {
       return {
         ok: false,
-        error: 'يرجى إدخال رقم هاتف مصري صحيح لنتواصل معك عند توفر الطلب',
+        error: 'تم استلام نفس الطلب/الاقتراح قبل قليل بالفعل — لا حاجة لإعادة الإرسال.',
       };
-    }
-    if (phoneClean && !/^[0-9]{10,15}$/.test(phoneClean)) {
-      return { ok: false, error: 'رقم الهاتف غير صالح' };
     }
 
     const id = `mpr-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     const entry = stripUndefined({
       id,
-      productName: cleanName.slice(0, 160),
-      normalizedName: normalizeMissingProductName(cleanName).slice(0, 160) || cleanName.slice(0, 160),
+      productName: checked.cleanName,
+      normalizedName: checked.normalizedName,
       mode: payload.mode,
-      unitOrSize: payload.unitOrSize?.trim().slice(0, 80) || undefined,
-      customerName: payload.customerName?.trim().slice(0, 120) || undefined,
-      customerPhone: phoneClean || undefined,
-      notes: payload.notes.trim().slice(0, 600),
+      unitOrSize: checked.unitOrSize,
+      customerName: checked.customerName,
+      customerPhone: checked.phoneClean || undefined,
+      notes: checked.combinedNotes,
       imageUrl: sanitizeImageForFirestore(payload.imageUrl),
       status: 'جديد' as const,
       occurrenceCount: 1,
@@ -4369,12 +4450,29 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       serverCreatedAt: serverTimestamp(),
     });
 
+    inFlightMissingKeysRef.current.add(fingerprint);
     try {
       await setDoc(doc(db, 'missing_product_requests', id), entry);
+      recordRecentMissingSubmission(fingerprint);
       return { ok: true };
     } catch (err) {
       console.error('submitMissingProductRequest error:', err);
-      return { ok: false, error: 'تعذر إرسال الطلب حاليًا، يرجى المحاولة مرة أخرى.' };
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر إرسال طلب/اقتراح المنتج',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return {
+        ok: false,
+        error:
+          classified.reason === 'offline' || classified.reason === 'quota_exceeded'
+            ? classified.messageAr
+            : 'تعذر إرسال الطلب حاليًا، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+      };
+    } finally {
+      inFlightMissingKeysRef.current.delete(fingerprint);
     }
   };
 
@@ -4386,7 +4484,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     const target = missingProductRequests.find((r) => r.id === requestId);
-    if (!actor || !target) return { ok: false, error: 'الطلب غير موجود' };
+    if (!actor || !target) return { ok: false, error: 'الطلب غير موجود أو الجلسة غير فعّالة' };
     try {
       const refDoc = doc(db, 'missing_product_requests', requestId);
       const snap = await getDoc(refDoc);
@@ -4398,7 +4496,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         stripUndefined({
           ...target,
           status,
-          adminReply: adminReply !== undefined ? adminReply.trim() || undefined : target.adminReply,
+          adminReply: adminReply !== undefined ? adminReply.trim().slice(0, 600) || undefined : target.adminReply,
           linkedProductId: linkedProductId ?? target.linkedProductId,
           updatedAt: new Date().toISOString(),
           serverCreatedAt,
@@ -4412,7 +4510,14 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: true };
     } catch (err) {
       console.error('updateMissingProductStatus error:', err);
-      return { ok: false, error: 'تعذر تحديث الحالة في قاعدة البيانات' };
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر تحديث حالة طلب/اقتراح المنتج',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return { ok: false, error: classified.messageAr || 'تعذر تحديث الحالة في قاعدة البيانات' };
     }
   };
 
@@ -4431,13 +4536,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     customerPhone: string;
   }): Promise<{ ok: boolean; error?: string }> => {
     const cleanName = payload.customerName.trim();
-    const phoneClean = payload.customerPhone.replace(/[^0-9]/g, '');
+    const phoneClean = normalizePhoneDigits(payload.customerPhone);
     if (cleanName.length < 2) {
       return { ok: false, error: 'يرجى كتابة اسمك للتواصل عند التوفر' };
     }
     if (!/^01[0125][0-9]{8}$/.test(phoneClean)) {
       return { ok: false, error: 'يرجى إدخال رقم هاتف مصري صحيح مكون من 11 رقمًا' };
     }
+    const dedupKey = `sal|${payload.productId}|${phoneClean}`;
+    if (inFlightMiscKeysRef.current.has(dedupKey)) {
+      return { ok: false, error: 'جاري تسجيل تنبيه التوفر بالفعل، يرجى الانتظار لحظة.' };
+    }
+    inFlightMiscKeysRef.current.add(dedupKey);
     const id = `sal-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     try {
       await setDoc(
@@ -4456,7 +4566,22 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: true };
     } catch (err) {
       console.error('submitStockAlert error:', err);
-      return { ok: false, error: 'تعذر تسجيل تنبيه التوفر حاليًا.' };
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر تسجيل تنبيه التوفر',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return {
+        ok: false,
+        error:
+          classified.reason === 'offline' || classified.reason === 'quota_exceeded'
+            ? classified.messageAr
+            : 'تعذر تسجيل تنبيه التوفر حاليًا.',
+      };
+    } finally {
+      inFlightMiscKeysRef.current.delete(dedupKey);
     }
   };
 
@@ -4493,13 +4618,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }): Promise<{ ok: boolean; error?: string }> => {
     const cleanName = payload.customerName.trim();
     const cleanComment = payload.comment.trim();
-    const phoneClean = (payload.customerPhone || '').replace(/[^0-9]/g, '');
+    const phoneClean = normalizePhoneDigits(payload.customerPhone || '');
     if (cleanName.length < 2 || cleanComment.length < 2) {
       return { ok: false, error: 'يرجى كتابة الاسم والملاحظة قبل الإرسال' };
     }
     if (phoneClean && !/^[0-9]{10,15}$/.test(phoneClean)) {
       return { ok: false, error: 'يرجى إدخال رقم هاتف صحيح أو تركه فارغًا' };
     }
+    const dedupKey = `sfb|${phoneClean || cleanName.toLowerCase()}|${cleanComment.toLowerCase()}`;
+    if (inFlightMiscKeysRef.current.has(dedupKey)) {
+      return { ok: false, error: 'جاري إرسال تقييمك بالفعل، يرجى الانتظار لحظة.' };
+    }
+    inFlightMiscKeysRef.current.add(dedupKey);
     const id = `sfb-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
     try {
       await setDoc(
@@ -4519,7 +4649,22 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: true };
     } catch (err) {
       console.error('submitSiteFeedback error:', err);
-      return { ok: false, error: 'تعذر إرسال التقييم حاليًا، يرجى المحاولة مرة أخرى.' };
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر إرسال تقييم تجربة الموقع',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return {
+        ok: false,
+        error:
+          classified.reason === 'offline' || classified.reason === 'quota_exceeded'
+            ? classified.messageAr
+            : 'تعذر إرسال التقييم حاليًا، يرجى المحاولة مرة أخرى.',
+      };
+    } finally {
+      inFlightMiscKeysRef.current.delete(dedupKey);
     }
   };
 
@@ -4685,6 +4830,13 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const target = categories.find((c) => c.id === categoryId);
+    const linkedCount = countProductsInCategory(categoryId, products);
+    if (linkedCount > 0) {
+      return {
+        ok: false,
+        error: `لا يمكن حذف قسم «${target?.name ?? categoryId}» لوجود ${linkedCount} منتجات مرتبطة به. يرجى نقل المنتجات لقسم آخر أولًا.`,
+      };
+    }
     try {
       await deleteDoc(doc(db, 'categories', categoryId));
       setCategories((prev) => {
@@ -4707,6 +4859,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const clean = stripUndefined(
       normalizeBannerCopy({
         ...banner,
+        slideDurationSec: clampBannerDurationSec(banner.slideDurationSec, 5),
         imageUrl: sanitizeImageForFirestore(banner.imageUrl),
       })
     );
@@ -4745,6 +4898,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         ...banner,
         id,
         sortOrder: banners.length + 1,
+        slideDurationSec: clampBannerDurationSec(banner.slideDurationSec, 5),
         imageUrl: sanitizeImageForFirestore(banner.imageUrl),
       })
     );

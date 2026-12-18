@@ -1,7 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Calendar, Layers, RefreshCw, Tag, Trash2 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { Coupon } from '../../types/taba';
+import { resolveSafeCategoryId } from '../../utils/productCategory';
 
 function toDateInput(iso?: string): string {
   if (!iso) return new Date().toISOString().slice(0, 10);
@@ -23,7 +24,9 @@ export const AdminOffersCoupons: React.FC = () => {
 
   // Bulk Offer Creator State
   const [bulkScope, setBulkScope] = useState<'category' | 'custom'>('category');
-  const [bulkCategoryId, setBulkCategoryId] = useState(categories[0]?.id ?? '');
+  const [bulkCategoryId, setBulkCategoryId] = useState(() =>
+    resolveSafeCategoryId(undefined, categories)
+  );
   const [selectedProdIds, setSelectedProdIds] = useState<string[]>([]);
   const [offerStartDate, setOfferStartDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [offerEndDate, setOfferEndDate] = useState(() =>
@@ -31,8 +34,13 @@ export const AdminOffersCoupons: React.FC = () => {
   );
   const [bulkMessage, setBulkMessage] = useState<string | null>(null);
 
+  useEffect(() => {
+    setBulkCategoryId((prev) => resolveSafeCategoryId(prev, categories));
+  }, [categories]);
+
   // Coupon Form State
   const [editingCouponId, setEditingCouponId] = useState<string | null>(null);
+  const [confirmDeleteCouponId, setConfirmDeleteCouponId] = useState<string | null>(null);
   const [code, setCode] = useState('');
   const [description, setDescription] = useState('');
   const [discountType, setDiscountType] = useState<'percent' | 'fixed'>('percent');
@@ -154,6 +162,7 @@ export const AdminOffersCoupons: React.FC = () => {
               onChange={(e) => setBulkCategoryId(e.target.value)}
               className="w-full sm:max-w-xs rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
             >
+              <option value="">— اختر القسم —</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name} ({products.filter((p) => p.categoryId === c.id).length} منتج)
@@ -406,14 +415,36 @@ export const AdminOffersCoupons: React.FC = () => {
                   >
                     {c.isActive ? 'نشط' : 'متوقف'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteCoupon(c.id)}
-                    aria-label="حذف الكوبون"
-                    className="p-2 text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {confirmDeleteCouponId === c.id ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void deleteCoupon(c.id);
+                          setConfirmDeleteCouponId(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        تأكيد الحذف
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCouponId(null)}
+                        className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer"
+                      >
+                        إلغاء
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteCouponId(c.id)}
+                      aria-label="حذف الكوبون"
+                      className="p-2 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  )}
                 </div>
               </div>
             );

@@ -47,6 +47,7 @@ export const AdminMaintenanceBackup: React.FC = () => {
   } | null>(null);
   const [actionMessage, setActionMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmDeleteSnapId, setConfirmDeleteSnapId] = useState<string | null>(null);
   const [errorLogs, setErrorLogs] = useState<AppErrorRecord[]>(() => getAppErrorLogs());
 
   useEffect(() => {
@@ -581,14 +582,36 @@ export const AdminMaintenanceBackup: React.FC = () => {
                     >
                       <Download className="w-3.5 h-3.5" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteBackupSnapshot(snap.id)}
-                      title="حذف النسخة"
-                      className="p-1.5 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {confirmDeleteSnapId === snap.id ? (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void deleteBackupSnapshot(snap.id);
+                            setConfirmDeleteSnapId(null);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          تأكيد الحذف
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteSnapId(null)}
+                          className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteSnapId(snap.id)}
+                        title="حذف النسخة"
+                        className="p-1.5 rounded-lg border border-slate-200 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

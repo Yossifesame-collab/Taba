@@ -22,7 +22,7 @@ export default defineConfig(({mode}) => {
         name: 'dev-verified-zip-download',
         apply: 'serve',
         configureServer(server) {
-          const zipPath = path.resolve(__dirname, 'taba-final-project.zip');
+          const zipPath = path.resolve(import.meta.dirname, 'taba-final-project.zip');
 
           const getZipMeta = () => {
             if (!fs.existsSync(zipPath)) return null;
@@ -255,8 +255,8 @@ export default defineConfig(({mode}) => {
             return;
           }
           const outDir = (this as unknown as { _outDir?: string })._outDir || 'dist';
-          const distDir = path.resolve(__dirname, outDir);
-          const srcAssets = path.resolve(__dirname, 'src/assets');
+          const distDir = path.resolve(import.meta.dirname, outDir);
+          const srcAssets = path.resolve(import.meta.dirname, 'src/assets');
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {
@@ -319,7 +319,7 @@ export default defineConfig(({mode}) => {
     },
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
       },
     },
     server: {

@@ -54,6 +54,8 @@ export const AdminDeliverySettings: React.FC = () => {
 
   const [newFaqQuestion, setNewFaqQuestion] = useState('');
   const [newFaqAnswer, setNewFaqAnswer] = useState('');
+  const [confirmDeleteZoneId, setConfirmDeleteZoneId] = useState<string | null>(null);
+  const [confirmDeleteFaqId, setConfirmDeleteFaqId] = useState<string | null>(null);
   const [backupMessage, setBackupMessage] = useState<string | null>(null);
 
   const handleAddZone = (e: React.FormEvent) => {
@@ -486,14 +488,36 @@ export const AdminDeliverySettings: React.FC = () => {
                 >
                   {z.isActive ? 'متاح' : 'متوقف'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => deleteZone(z.id)}
-                  aria-label="حذف المنطقة"
-                  className="p-2 text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
+                {confirmDeleteZoneId === z.id ? (
+                  <div className="inline-flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void deleteZone(z.id);
+                        setConfirmDeleteZoneId(null);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      تأكيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteZoneId(null)}
+                      className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteZoneId(z.id)}
+                    aria-label="حذف المنطقة"
+                    className="p-2 text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -624,14 +648,36 @@ export const AdminDeliverySettings: React.FC = () => {
                   <div className="font-bold text-slate-900">{faq.question}</div>
                   <div className="text-slate-600 mt-1">{faq.answer}</div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => deleteFaq(faq.id)}
-                  className="text-slate-400 hover:text-[#DC2626] p-1 cursor-pointer shrink-0"
-                  aria-label="حذف السؤال"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {confirmDeleteFaqId === faq.id ? (
+                  <div className="inline-flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void deleteFaq(faq.id);
+                        setConfirmDeleteFaqId(null);
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      تأكيد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteFaqId(null)}
+                      className="px-2 py-1 rounded-lg border border-slate-200 text-slate-600 text-[11px] font-semibold cursor-pointer"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteFaqId(faq.id)}
+                    className="text-slate-400 hover:text-[#DC2626] p-1 cursor-pointer shrink-0"
+                    aria-label="حذف السؤال"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
               </div>
             ))}
           </div>

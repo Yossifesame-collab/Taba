@@ -10,6 +10,12 @@ import {
   ProductVisualKind,
 } from '../../types/taba';
 import { formatBytes, uploadImageWithFallback } from '../../utils/imageProcessor';
+import { buildPrefillProductFormState } from '../../utils/missingProduct';
+import {
+  countProductsInCategory,
+  isValidCategoryId,
+  resolveSafeCategoryId,
+} from '../../utils/productCategory';
 import { ProductVisual } from '../ProductVisual';
 
 interface AdminProductsProps {
@@ -17,6 +23,16 @@ interface AdminProductsProps {
   prefillMissingRequest?: MissingProductRequest | null;
   onClearPrefillMissing?: () => void;
 }
+
+const QUICK_PRODUCT_COLORS: ProductColorOption[] = [
+  { name: 'أبيض', hex: '#ffffff' },
+  { name: 'أسود', hex: '#000000' },
+  { name: 'رمادي', hex: '#6b7280' },
+  { name: 'أزرق', hex: '#0b347e' },
+  { name: 'أحمر', hex: '#dc2626' },
+  { name: 'أخضر', hex: '#15803d' },
+  { name: 'بيج', hex: '#d6c6b2' },
+];
 
 export const AdminProducts: React.FC<AdminProductsProps> = ({
   focusedProductId,
@@ -42,7 +58,12 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
   const [shortDescription, setShortDescription] = useState('');
   const [unitOrSize, setUnitOrSize] = useState('');
   const [details, setDetails] = useState('');
-  const [categoryId, setCategoryId] = useState(categories[0]?.id ?? '');
+  const [categoryId, setCategoryId] = useState(() =>
+    resolveSafeCategoryId(
+      [...categories].sort((a, b) => a.sortOrder - b.sortOrder)[0]?.id ?? '',
+      categories
+    )
+  );
   const [availability, setAvailability] = useState<AvailabilityStatus>('متوفر');
   const [stockQty, setStockQty] = useState(20);
   const [lowStockThreshold, setLowStockThreshold] = useState(8);
@@ -76,6 +97,10 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
   const [editingCatName, setEditingCatName] = useState('');
   const [editingCatIcon, setEditingCatIcon] = useState<ProductVisualKind>('tissue');
   const [tableQuery, setTableQuery] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [busyDeleteId, setBusyDeleteId] = useState<string | null>(null);
+  const [confirmDeleteCatId, setConfirmDeleteCatId] = useState<string | null>(null);
+  const [catFeedback, setCatFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
   const sortedCategories = useMemo(
     () => [...categories].sort((a, b) => a.sortOrder - b.sortOrder),
@@ -97,7 +122,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setShortDescription('');
     setUnitOrSize('');
     setDetails('');
-    setCategoryId(categories[0]?.id ?? '');
+    setCategoryId(sortedCategories[0]?.id ?? '');
     setAvailability('متوفر');
     setStockQty(20);
     setLowStockThreshold(8);
@@ -109,6 +134,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setVisualKind('tissue');
     setImageUrl(undefined);
     setOriginalImageUrl(undefined);
+    setKeepOriginalImage(false);
     setCompressionInfo(null);
     setLinkedMissingId(null);
     setColorOptions([]);
@@ -143,23 +169,63 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setColorOptions(prod.colorOptions ? [...prod.colorOptions] : []);
     setSizeOptions(prod.sizeOptions ? [...prod.sizeOptions] : []);
     setGalleryImages(prod.galleryImages ? [...prod.galleryImages] : []);
+    setLinkedMissingId(null);
     setCompressionInfo(prod.originalImageUrl ? 'تم الاحتفاظ بنسخة أصلية مع النسخة المضغوطة' : null);
-    setSaveFeedback(null);
+    setSaveFeedback(
+      isValidCategoryId(prod.categoryId, categories)
+        ? null
+        : {
+            ok: false,
+            text: 'تنبيه: هذا المنتج مرتبط بقسم قديم أو محذوف. يرجى اختيار القسم الصحيح ثم الضغط على حفظ.',
+          }
+    );
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  // Prevent stale/seed category IDs from persisting if Firestore categories sync or change
+  useEffect(() => {
+    if (!editingId && categoryId && !isValidCategoryId(categoryId, categories)) {
+      setCategoryId('');
+      setSaveFeedback({
+        ok: false,
+        text: 'تم تحديث قائمة الأقسام — يرجى إعادة اختيار القسم الصحيح للمنتج قبل الحفظ.',
+      });
+    }
+  }, [categories, categoryId, editingId]);
+
   useEffect(() => {
     if (!prefillMissingRequest) return;
-    setEditingId(null);
-    setName(prefillMissingRequest.productName);
-    setUnitOrSize(prefillMissingRequest.unitOrSize ?? '');
-    setShortDescription(prefillMissingRequest.notes || `منتج مضاف بناءً على طلب عميل`);
-    setDetails(prefillMissingRequest.notes ?? '');
-    setImageUrl(prefillMissingRequest.imageUrl);
-    setLinkedMissingId(prefillMissingRequest.id);
+    const fresh = buildPrefillProductFormState(prefillMissingRequest, '');
+    setEditingId(fresh.editingId);
+    setName(fresh.name);
+    setShortDescription(fresh.shortDescription);
+    setUnitOrSize(fresh.unitOrSize);
+    setDetails(fresh.details);
+    setCategoryId(fresh.categoryId);
+    setAvailability(fresh.availability);
+    setStockQty(fresh.stockQty);
+    setLowStockThreshold(fresh.lowStockThreshold);
+    setInternalPrice(fresh.internalPrice);
+    setIsNew(fresh.isNew);
+    setIsOffer(fresh.isOffer);
+    setIsFeaturedPick(fresh.isFeaturedPick);
+    setIsVisible(fresh.isVisible);
+    setVisualKind(fresh.visualKind);
+    setImageUrl(fresh.imageUrl);
+    setOriginalImageUrl(fresh.originalImageUrl);
+    setKeepOriginalImage(fresh.keepOriginalImage);
+    setCompressionInfo(fresh.compressionInfo);
+    setLinkedMissingId(fresh.linkedMissingId);
+    setColorOptions([]);
+    setNewColorName('');
+    setNewColorHex('#0b347e');
+    setSizeOptions([]);
+    setNewSizeLabel('');
+    setNewSizeDelta('');
+    setGalleryImages([]);
     setSaveFeedback({
       ok: true,
-      text: `تم تجهيز بيانات المنتج من طلب العميل («${prefillMissingRequest.productName}») — راجع السعر والقسم ثم اضغط إضافة.`,
+      text: `تم تفريغ النموذج وتعبئة اسم المنتج من طلب العميل («${prefillMissingRequest.productName}»). لم يتم نشر المنتج تلقائيًا — اختر القسم وأكمل السعر الداخلي وجميع البيانات ثم فعّل «ظاهر للعملاء» عند الجاهزية واضغط إضافة.`,
     });
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [prefillMissingRequest]);
@@ -204,12 +270,31 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || savingProduct) return;
+    if (!isValidCategoryId(categoryId, categories)) {
+      setSaveFeedback({
+        ok: false,
+        text: 'يرجى اختيار قسم صحيح وموجود للمنتج قبل الحفظ (لا يُسمح بحفظ قسم قديم أو غير مرتبط).',
+      });
+      return;
+    }
+    if (internalPrice < 0 || !Number.isFinite(internalPrice)) {
+      setSaveFeedback({
+        ok: false,
+        text: 'يرجى إدخال سعر داخلي صحيح (0 أو أكثر).',
+      });
+      return;
+    }
+    const wasEditing = Boolean(editingId);
+    const wasVisible = isVisible;
+    const savedTitle = name.trim();
+    const activeLinkedMissingId = linkedMissingId;
+
     setSavingProduct(true);
     setSaveFeedback(null);
     try {
       const res = await saveProduct({
         id: editingId ?? undefined,
-        name: name.trim(),
+        name: savedTitle,
         shortDescription: shortDescription.trim(),
         unitOrSize: unitOrSize.trim() || undefined,
         details: details.trim() || undefined,
@@ -235,31 +320,40 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
         return;
       }
 
-      if (linkedMissingId) {
+      if (activeLinkedMissingId) {
         await updateMissingProductStatus(
-          linkedMissingId,
-          'تمت الإضافة للموقع',
-          `تمت إضافة المنتج «${name.trim()}» رسميًا إلى متجر طابا.`
+          activeLinkedMissingId,
+          wasVisible ? 'تمت الإضافة للموقع' : 'قيد المراجعة',
+          wasVisible
+            ? `تمت إضافة المنتج «${savedTitle}» ونشره رسميًا على متجر طابا.`
+            : `تم حفظ المنتج «${savedTitle}» كمسودة مخفية عن العملاء — بانتظار المراجعة والنشر اليدوي.`
         );
       }
 
-      const savedTitle = name.trim();
       resetForm();
       setSaveFeedback({
         ok: true,
-        text: editingId
+        text: wasEditing
           ? `تم تحديث المنتج «${savedTitle}» ومزامنة الصورة والبيانات بنجاح.`
-          : `تمت إضافة المنتج «${savedTitle}» للموقع بنجاح.`,
+          : wasVisible
+          ? `تمت إضافة المنتج «${savedTitle}» ونشره للعملاء بنجاح.`
+          : `تم حفظ المنتج «${savedTitle}» كمسودة مخفية عن العملاء (يمكنك إظهاره عند المراجعة).`,
       });
     } finally {
       setSavingProduct(false);
     }
   };
 
-  const handleAddCategory = (e: React.FormEvent) => {
+  const handleAddCategory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newCategoryName.trim()) return;
-    addCategory(newCategoryName, newCategoryIcon);
+    setCatFeedback(null);
+    const res = await addCategory(newCategoryName, newCategoryIcon);
+    if (!res.ok) {
+      setCatFeedback({ ok: false, text: res.error ?? 'تعذر إضافة القسم.' });
+      return;
+    }
+    setCatFeedback({ ok: true, text: `تمت إضافة القسم «${newCategoryName.trim()}» بنجاح.` });
     setNewCategoryName('');
     setNewCategoryIcon('personalcare');
   };
@@ -303,11 +397,16 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                   </select>
                   <button
                     type="button"
-                    onClick={() => {
-                      updateCategoryDetails(cat.id, {
+                    onClick={async () => {
+                      const res = await updateCategoryDetails(cat.id, {
                         name: editingCatName,
                         iconKey: editingCatIcon,
                       });
+                      if (!res.ok) {
+                        setCatFeedback({ ok: false, text: res.error ?? 'تعذر تعديل القسم.' });
+                        return;
+                      }
+                      setCatFeedback({ ok: true, text: 'تم تحديث بيانات القسم بنجاح.' });
                       setEditingCatId(null);
                     }}
                     className="p-1 text-emerald-700 cursor-pointer"
@@ -327,6 +426,9 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
               ) : (
                 <span className="font-bold">
                   {idx + 1}. {cat.name}
+                  <span className="mr-2 text-[11px] font-medium text-slate-500 tabular-nums">
+                    ({countProductsInCategory(cat.id, products)} منتج)
+                  </span>
                 </span>
               )}
 
@@ -361,20 +463,58 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                 >
                   <Edit3 className="w-3.5 h-3.5" />
                 </button>
-                {categories.length > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => deleteCategory(cat.id)}
-                    aria-label={`حذف قسم ${cat.name}`}
-                    className="p-1 rounded border border-slate-200 bg-white text-slate-400 hover:text-[#DC2626] cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                )}
+                {categories.length > 1 &&
+                  (confirmDeleteCatId === cat.id ? (
+                    <div className="inline-flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await deleteCategory(cat.id);
+                          if (!res.ok) {
+                            setCatFeedback({ ok: false, text: res.error ?? 'تعذر حذف القسم.' });
+                          } else {
+                            setCatFeedback({ ok: true, text: `تم حذف قسم «${cat.name}».` });
+                          }
+                          setConfirmDeleteCatId(null);
+                        }}
+                        className="px-2 py-0.5 rounded bg-[#DC2626] text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        تأكيد
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteCatId(null)}
+                        className="px-1.5 py-0.5 rounded border border-slate-200 bg-white text-slate-600 text-[11px] cursor-pointer"
+                      >
+                        إلغاء
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteCatId(cat.id)}
+                      aria-label={`حذف قسم ${cat.name}`}
+                      className="p-1 rounded border border-slate-200 bg-white text-slate-400 hover:text-[#DC2626] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  ))}
               </div>
             </div>
           ))}
         </div>
+        {catFeedback && (
+          <div
+            role="status"
+            className={`rounded-lg border px-3 py-2 text-xs font-semibold ${
+              catFeedback.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border-red-200 text-[#DC2626]'
+            }`}
+          >
+            {catFeedback.text}
+          </div>
+        )}
         <form onSubmit={handleAddCategory} className="flex flex-wrap items-center gap-2 max-w-xl pt-2">
           <input
             type="text"
@@ -411,15 +551,22 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
       >
         <div className="flex items-center justify-between">
           <h3 className="text-base font-bold text-slate-900">
-            {editingId ? 'تعديل المنتج' : 'إضافة منتج جديد'}
+            {editingId
+              ? 'تعديل المنتج'
+              : linkedMissingId
+              ? 'إضافة منتج جديد (من اقتراح / طلب عميل)'
+              : 'إضافة منتج جديد'}
           </h3>
-          {editingId && (
+          {(editingId || linkedMissingId) && (
             <button
               type="button"
-              onClick={resetForm}
+              onClick={() => {
+                resetForm();
+                setSaveFeedback(null);
+              }}
               className="text-xs font-semibold text-slate-600 hover:underline cursor-pointer"
             >
-              إلغاء التعديل
+              {editingId ? 'إلغاء التعديل' : 'إلغاء وتفريغ النموذج'}
             </button>
           )}
         </div>
@@ -438,12 +585,14 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
           </div>
 
           <div>
-            <label className="block text-xs font-bold text-slate-700 mb-1">القسم</label>
+            <label className="block text-xs font-bold text-slate-700 mb-1">القسم *</label>
             <select
+              required
               value={categoryId}
               onChange={(e) => setCategoryId(e.target.value)}
               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
             >
+              <option value="">-- اختر القسم المناسب --</option>
               {sortedCategories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -617,6 +766,39 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
               <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
                 <Palette className="w-3.5 h-3.5 text-[#1D4ED8]" />
                 <span>الألوان / الأشكال المتاحة ({colorOptions.length})</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {QUICK_PRODUCT_COLORS.map((preset) => {
+                  const alreadyAdded = colorOptions.some(
+                    (c) =>
+                      c.hex.toLowerCase() === preset.hex.toLowerCase() ||
+                      c.name.trim() === preset.name
+                  );
+                  return (
+                    <button
+                      key={preset.hex}
+                      type="button"
+                      disabled={alreadyAdded || colorOptions.length >= 12}
+                      onClick={() => {
+                        if (alreadyAdded || colorOptions.length >= 12) return;
+                        setColorOptions((prev) => [...prev, { ...preset }]);
+                      }}
+                      title={alreadyAdded ? `تمت إضافة ${preset.name}` : `إضافة ${preset.name}`}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-full border text-[11px] font-semibold transition-colors ${
+                        alreadyAdded
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 cursor-default'
+                          : 'border-slate-200 bg-white hover:border-[#1D4ED8] text-slate-700 cursor-pointer'
+                      }`}
+                    >
+                      <span
+                        className="w-3 h-3 rounded-full border border-slate-300 shrink-0"
+                        style={{ backgroundColor: preset.hex }}
+                      />
+                      <span>{preset.name}</span>
+                      {alreadyAdded && <Check className="w-3 h-3" />}
+                    </button>
+                  );
+                })}
               </div>
               <div className="flex items-center gap-2">
                 <input
@@ -903,7 +1085,11 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                     )}
                   </td>
                   <td className="p-3 text-slate-600">
-                    {categories.find((c) => c.id === prod.categoryId)?.name ?? '—'}
+                    {categories.find((c) => c.id === prod.categoryId)?.name ?? (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded bg-red-50 border border-red-200 text-[#DC2626] text-[11px] font-bold">
+                        قسم غير مرتبط — عدّل القسم
+                      </span>
+                    )}
                   </td>
                   <td className="p-3 tabular-nums font-semibold text-slate-900">
                     {prod.internalPrice} ج.م
@@ -916,7 +1102,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                     {prod.stockQty}
                   </td>
                   <td className="p-3 text-slate-700">{prod.availability}</td>
-                  <td className="p-3 flex items-center gap-2">
+                  <td className="p-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => loadForEdit(prod)}
@@ -924,13 +1110,52 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                     >
                       تعديل
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => deleteProduct(prod.id)}
-                      className="text-xs font-semibold text-[#DC2626] hover:underline cursor-pointer"
-                    >
-                      حذف
-                    </button>
+                    {confirmDeleteId === prod.id ? (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busyDeleteId === prod.id}
+                          onClick={async () => {
+                            setBusyDeleteId(prod.id);
+                            try {
+                              const res = await deleteProduct(prod.id);
+                              if (!res.ok) {
+                                setSaveFeedback({
+                                  ok: false,
+                                  text: res.error ?? 'تعذر حذف المنتج حاليًا.',
+                                });
+                              } else {
+                                setSaveFeedback({
+                                  ok: true,
+                                  text: `تم حذف المنتج «${prod.name}».`,
+                                });
+                              }
+                            } finally {
+                              setBusyDeleteId(null);
+                              setConfirmDeleteId(null);
+                            }
+                          }}
+                          className="text-xs font-bold text-white bg-[#DC2626] hover:bg-red-700 disabled:opacity-60 px-2 py-0.5 rounded cursor-pointer"
+                        >
+                          {busyDeleteId === prod.id ? 'جاري...' : 'تأكيد الحذف'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="text-xs font-semibold text-slate-600 hover:underline cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(prod.id)}
+                        className="text-xs font-semibold text-[#DC2626] hover:underline cursor-pointer"
+                      >
+                        حذف
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
