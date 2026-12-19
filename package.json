@@ -3,24 +3,30 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
+  "engines": {
+    "node": "^20.19.0 || >=22.13.0",
+    "npm": ">=10.0.0"
+  },
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev:test": "node scripts/run-vite-target.mjs taba-test --port=3000 --host=0.0.0.0",
+    "dev:prod": "node scripts/run-vite-target.mjs prod --port=3000 --host=0.0.0.0",
     "build": "vite build",
-    "build:test": "VITE_FIREBASE_TARGET=taba-test vite build --outDir dist-test",
+    "build:prod": "node scripts/run-vite-target.mjs prod build",
+    "build:test": "node scripts/run-vite-target.mjs taba-test build --outDir dist-test",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "preview:test": "vite preview --outDir dist-test --port=4173",
+    "clean": "node -e \"const fs=require('node:fs'); for (const p of ['dist','dist-test','server.js']) fs.rmSync(p,{recursive:true,force:true});\"",
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
     "test": "tsx scripts/run-tests.ts",
     "verify:all": "npm run lint && npm run lint:rules && npm test && npm run build:test && tsx scripts/verify-launch-readiness.ts"
   },
   "dependencies": {
-    "@firebase/eslint-plugin-security-rules": "^0.0.2",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
-    "eslint": "^10.15.0",
     "express": "^4.21.2",
     "firebase": "^13.4.0",
     "lucide-react": "^0.546.0",
@@ -30,14 +36,16 @@
     "vite": "^8.3.0"
   },
   "devDependencies": {
+    "@firebase/eslint-plugin-security-rules": "^0.0.2",
+    "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "autoprefixer": "^10.4.21",
-    "esbuild": "^0.25.0",
+    "esbuild": "^0.28.0",
+    "eslint": "^10.15.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2",
-    "@types/express": "^4.17.21"
+    "typescript": "~5.9.3"
   }
 }

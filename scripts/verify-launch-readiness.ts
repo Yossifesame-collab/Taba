@@ -45,6 +45,17 @@ const firebaseJson = readJson<{
   hosting?: { public?: string; site?: string };
 }>('firebase.json');
 
+const firebaseTestJson = readJson<{
+  firestore?: { database?: string; rules?: string };
+  storage?: { rules?: string };
+  hosting?: { public?: string; ignore?: string[] };
+}>('firebase.test.json');
+assert.equal(firebaseTestJson.hosting?.public, 'dist-test', 'firebase.test.json must publish dist-test');
+assert.equal(
+  firebaseTestJson.firestore?.database,
+  undefined,
+  'firebase.test.json must NEVER target production firestore.database'
+);
 assert.equal(
   firebaseJson.firestore?.database,
   prodCfg.firestoreDatabaseId,
@@ -56,10 +67,10 @@ assert.equal(firebaseJson.hosting?.public, 'dist');
 const hasFirebaseRc = fs.existsSync(path.join(ROOT, '.firebaserc'));
 
 console.log('[PASS] 1. Local Config Check:');
-console.log(`       Prod Project ID:       ${prodCfg.projectId}`);
+console.log(`       Prod Data Project ID:  ${prodCfg.projectId}`);
 console.log(`       Prod Firestore DB ID:  ${prodCfg.firestoreDatabaseId}`);
 console.log(`       Prod Storage Bucket:   ${prodCfg.storageBucket}`);
-console.log(`       Test Project ID:       ${testCfg.projectId}`);
+console.log(`       Test Project ID:       ${testCfg.projectId} (db=${testCfg.firestoreDatabaseId}, public=${firebaseTestJson.hosting?.public})`);
 console.log(`       .firebaserc present:   ${hasFirebaseRc} | hosting.site set: ${Boolean(firebaseJson.hosting?.site)}`);
 
 // Verify isolated test build does not embed production project ID or unused assets
@@ -77,8 +88,13 @@ if (fs.existsSync(distTestAssetsDir)) {
   const appCombined = appJsFiles
     .map((f) => fs.readFileSync(path.join(distTestAssetsDir, f), 'utf8'))
     .join('\n')
-    .replace(/RegExp\(`[^`]*2007\([^)]+\)`,`g[iu]*`\)/g, '');
-  assert.equal(appCombined.includes('2007'), false, 'dist-test app chunks must not contain stale founding year 2007');
+    .replace(/RegExp\(`[^`]*2008\([^)]+\)`,`g[iu]*`\)/g, '')
+    .replace(/RegExp\("[^"]*2008\([^)]+\)","g[iu]*"\)/g, '');
+  assert.equal(
+    appCombined.includes('2008'),
+    false,
+    'dist-test app chunks must not contain stale founding year 2008'
+  );
 
   const distImagesDir = path.join(distTestDir, 'src', 'assets', 'images');
   if (fs.existsSync(distImagesDir)) {
@@ -92,10 +108,11 @@ if (fs.existsSync(distTestAssetsDir)) {
 
   const distIndexHtml = fs.readFileSync(path.join(distTestDir, 'index.html'), 'utf8');
   assert.ok(distIndexHtml.includes('taba-store.com'), 'dist-test index.html should keep canonical domain setup');
-  assert.equal(distIndexHtml.includes('2007'), false, 'dist-test index.html must use founding year 2008 only');
+  assert.ok(distIndexHtml.includes('2007'), 'dist-test index.html must include official founding year 2007');
+  assert.equal(distIndexHtml.includes('2008'), false, 'dist-test index.html must use founding year 2007 only');
   assert.equal(fs.existsSync(path.join(distTestDir, 'backups')), false, 'backups directory must never be copied into dist-test');
 
-  console.log('[PASS] 2. Test Build Isolation, Asset Exclusion & SEO Check: dist-test targets taba-test-6bcd9 only (0 prod refs, 0 hero_ assets, 0 backups, 0 stale 2007).');
+  console.log('[PASS] 2. Test Build Isolation, Asset Exclusion & SEO Check: dist-test targets taba-test-6bcd9 only (0 prod refs, 0 hero_ assets, 0 backups, official year 2007, 0 stale 2008).');
 } else {
   console.log('[WARN] 2. dist-test/assets not found; run npm run build:test to refresh test UAT bundle.');
 }

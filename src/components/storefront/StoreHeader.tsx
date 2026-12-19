@@ -265,19 +265,6 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                 >
                   واتساب
                 </a>
-                {settings.socialLinks.messengerUrl && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <a
-                      href={settings.socialLinks.messengerUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="hover:underline font-semibold"
-                    >
-                      ماسنجر
-                    </a>
-                  </>
-                )}
               </div>
             </div>
           )}
@@ -948,16 +935,6 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                   className="px-3 py-2 rounded-lg bg-[#1877f2] text-white text-xs font-bold text-center"
                 >
                   فيسبوك
-                </a>
-              )}
-              {settings.socialLinks.messengerUrl && (
-                <a
-                  href={settings.socialLinks.messengerUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-2 rounded-lg bg-[#0084ff] text-white text-xs font-bold text-center"
-                >
-                  ماسنجر
                 </a>
               )}
               {settings.socialLinks.instagramUrl && (

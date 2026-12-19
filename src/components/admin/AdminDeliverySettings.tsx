@@ -275,7 +275,7 @@ export const AdminDeliverySettings: React.FC = () => {
             checked={settings.splashEnabled}
             onChange={(e) => updateSettings({ splashEnabled: e.target.checked })}
           />
-          <span>تفعيل شاشة الترحيب (19 عامًا من الثقة منذ 2008) عند دخول المتجر</span>
+          <span>تفعيل شاشة الترحيب (19 عامًا من الثقة منذ 2007) عند دخول المتجر</span>
         </label>
       </div>
 

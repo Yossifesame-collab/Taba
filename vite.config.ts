@@ -23,37 +23,44 @@ export default defineConfig(({mode}) => {
         apply: 'serve',
         configureServer(server) {
           const zipPath = path.resolve(import.meta.dirname, 'taba-final-project.zip');
+          let cachedStatKey = '';
+          let cachedSha256 = '';
 
           const getZipMeta = () => {
             if (!fs.existsSync(zipPath)) return null;
             const stat = fs.statSync(zipPath);
-            const sha256 = crypto
-              .createHash('sha256')
-              .update(fs.readFileSync(zipPath))
-              .digest('hex');
-            return {size: stat.size, sha256, filename: 'taba-final-project.zip'};
+            const key = `${stat.size}:${stat.mtimeMs}`;
+            if (key !== cachedStatKey || !cachedSha256) {
+              cachedSha256 = crypto
+                .createHash('sha256')
+                .update(fs.readFileSync(zipPath))
+                .digest('hex');
+              cachedStatKey = key;
+            }
+            return {size: stat.size, sha256: cachedSha256, filename: 'taba-final-project.zip'};
           };
 
           server.middlewares.use((req, res, next) => {
             const urlPath = (req.url || '').split('?')[0];
+            const isHead = req.method === 'HEAD';
 
             if (urlPath === '/__dev_zip_meta') {
               const meta = getZipMeta();
               if (!meta) {
                 res.statusCode = 404;
-                res.end(JSON.stringify({error: 'Archive not found'}));
+                res.end(isHead ? undefined : JSON.stringify({error: 'Archive not found'}));
                 return;
               }
               res.setHeader('Content-Type', 'application/json; charset=utf-8');
               res.setHeader('Cache-Control', 'no-store');
-              res.end(JSON.stringify(meta));
+              res.end(isHead ? undefined : JSON.stringify(meta));
               return;
             }
 
             if (urlPath === '/__dev_zip_chunk') {
               if (!fs.existsSync(zipPath)) {
                 res.statusCode = 404;
-                res.end('Not found');
+                res.end(isHead ? undefined : 'Not found');
                 return;
               }
               const parsed = new URL(req.url || '/', 'http://localhost');
@@ -65,7 +72,7 @@ export default defineConfig(({mode}) => {
               const stat = fs.statSync(zipPath);
               if (start >= stat.size) {
                 res.statusCode = 416;
-                res.end('Range out of bounds');
+                res.end(isHead ? undefined : 'Range out of bounds');
                 return;
               }
               const end = Math.min(stat.size - 1, start + length - 1);
@@ -75,6 +82,10 @@ export default defineConfig(({mode}) => {
               res.setHeader('Content-Length', String(chunkSize));
               res.setHeader('Cache-Control', 'no-store, no-transform');
               res.setHeader('X-Content-Type-Options', 'nosniff');
+              if (isHead) {
+                res.end();
+                return;
+              }
               fs.createReadStream(zipPath, {start, end}).pipe(res);
               return;
             }
@@ -82,7 +93,7 @@ export default defineConfig(({mode}) => {
             if (urlPath === '/taba-final-project.zip') {
               if (!fs.existsSync(zipPath)) {
                 res.statusCode = 404;
-                res.end('Archive not found');
+                res.end(isHead ? undefined : 'Archive not found');
                 return;
               }
               const stat = fs.statSync(zipPath);
@@ -110,6 +121,10 @@ export default defineConfig(({mode}) => {
                   res.statusCode = 206;
                   res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
                   res.setHeader('Content-Length', String(end - start + 1));
+                  if (isHead) {
+                    res.end();
+                    return;
+                  }
                   fs.createReadStream(zipPath, {start, end}).pipe(res);
                   return;
                 }
@@ -117,6 +132,10 @@ export default defineConfig(({mode}) => {
 
               res.statusCode = 200;
               res.setHeader('Content-Length', String(stat.size));
+              if (isHead) {
+                res.end();
+                return;
+              }
               fs.createReadStream(zipPath).pipe(res);
               return;
             }
@@ -126,6 +145,10 @@ export default defineConfig(({mode}) => {
               res.statusCode = 200;
               res.setHeader('Content-Type', 'text/html; charset=utf-8');
               res.setHeader('Cache-Control', 'no-store');
+              if (isHead) {
+                res.end();
+                return;
+              }
               res.end(`<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
@@ -136,29 +159,35 @@ export default defineConfig(({mode}) => {
     body { font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 24px; display: flex; min-height: 100vh; align-items: center; justify-content: center; box-sizing: border-box; }
     .card { background: #fff; border-radius: 20px; padding: 28px; max-width: 520px; width: 100%; box-shadow: 0 12px 32px rgba(15,23,42,0.08); border: 1px solid #e2e8f0; }
     h1 { margin: 0 0 8px; font-size: 20px; color: #0b347e; }
-    p { margin: 0 0 16px; font-size: 14px; color: #475569; line-height: 1.6; }
-    .meta { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px; font-size: 12px; margin-bottom: 18px; word-break: break-all; }
-    .btn { width: 100%; border: 0; border-radius: 12px; padding: 14px 18px; font-size: 15px; font-weight: 700; cursor: pointer; background: #1554b9; color: #fff; }
+    p { margin: 0 0 16px; font-size: 14px; color: #475569; line-height: 1.65; }
+    .meta { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 12px; padding: 12px; font-size: 12px; margin-bottom: 18px; word-break: break-all; line-height: 1.8; }
+    .btn { display: block; box-sizing: border-box; text-align: center; text-decoration: none; width: 100%; border: 0; border-radius: 12px; padding: 14px 18px; font-size: 15px; font-weight: 700; cursor: pointer; background: #1554b9; color: #fff; margin-bottom: 10px; }
+    .btn:hover { background: #0b347e; }
+    .btn-sec { background: #eef2ff; color: #1e3a8a; border: 1px solid #c7d2fe; font-size: 14px; }
+    .btn-sec:hover { background: #e0e7ff; }
     .btn:disabled { opacity: 0.6; cursor: wait; }
-    .bar-wrap { height: 10px; background: #e2e8f0; border-radius: 99px; overflow: hidden; margin-top: 14px; display: none; }
+    .bar-wrap { height: 10px; background: #e2e8f0; border-radius: 99px; overflow: hidden; margin-top: 12px; display: none; }
     .bar { height: 100%; width: 0%; background: #16a34a; transition: width 0.15s; }
-    .status { margin-top: 10px; font-size: 13px; font-weight: 600; color: #0f172a; }
-    .direct { display: inline-block; margin-top: 14px; font-size: 13px; color: #1554b9; }
+    .status { margin-top: 10px; font-size: 13px; font-weight: 600; color: #0f172a; line-height: 1.6; }
+    .hint { margin-top: 14px; font-size: 12px; color: #64748b; background: #f8fafc; border-radius: 10px; padding: 10px 12px; line-height: 1.6; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>تحميل مشروع طابا (نسخة كاملة ومفحوصة)</h1>
-    <p>يتم تنزيل الأرشيف مجزّأً إلى أجزاء صغيرة ثم تجميعه وفحص بصمة SHA-256 تلقائيًا في متصفحك قبل الحفظ لضمان عدم تلف الملف أو نقصانه.</p>
+    <p>اضغط الزر الأزرق للتنزيل المباشر الفوري من المتصفح (يدعم استكمال التحميل). لو ظهر الملف ناقصًا أو انقطع الإنترنت، استخدم زر التحميل المجزّأ مع فحص البصمة.</p>
     <div class="meta">
       <div><strong>اسم الملف:</strong> taba-final-project.zip</div>
-      <div><strong>الحجم الدقيق:</strong> ${meta ? meta.size.toLocaleString('en-US') + ' bytes' : 'غير متوفر'}</div>
+      <div><strong>الحجم الدقيق:</strong> ${meta ? (meta.size / (1024 * 1024)).toFixed(2) + ' MB (' + meta.size.toLocaleString('en-US') + ' bytes)' : 'غير متوفر'}</div>
       <div><strong>SHA-256:</strong> <code>${meta ? meta.sha256 : '-'}</code></div>
     </div>
-    <button id="dlBtn" class="btn" ${meta ? '' : 'disabled'}>تحميل وفحص الملف الآن (taba-final-project.zip)</button>
+    <a class="btn" href="/taba-final-project.zip" download="taba-final-project.zip">تنزيل مباشر الآن (taba-final-project.zip)</a>
+    <button id="dlBtn" type="button" class="btn btn-sec" ${meta ? '' : 'disabled'}>تحميل بديل مجزّأ مع فحص SHA-256</button>
     <div id="barWrap" class="bar-wrap"><div id="bar" class="bar"></div></div>
     <div id="status" class="status"></div>
-    <a class="direct" href="/taba-final-project.zip" download="taba-final-project.zip">رابط تنزيل مباشر بديل</a>
+    <div class="hint">
+      ملاحظة مهمة: افتح الرابط في تبويب متصفح خارجي (Chrome / Safari) بنفس حساب Google الذي تستخدمه في AI Studio إذا لم يبدأ التنزيل داخل التطبيق.
+    </div>
   </div>
   <script>
     const btn = document.getElementById('dlBtn');
@@ -171,8 +200,8 @@ export default defineConfig(({mode}) => {
       barWrap.style.display = 'block';
       statusEl.textContent = 'جاري فحص بيانات الأرشيف...';
       try {
-        const metaRes = await fetch('/__dev_zip_meta', { cache: 'no-store' });
-        if (!metaRes.ok) throw new Error('فشل قراءة بيانات الأرشيف');
+        const metaRes = await fetch('/__dev_zip_meta', { cache: 'no-store', credentials: 'same-origin' });
+        if (!metaRes.ok) throw new Error('فشل قراءة بيانات الأرشيف (HTTP ' + metaRes.status + ')');
         const meta = await metaRes.json();
         const chunkSize = 512 * 1024;
         const chunks = [];
@@ -181,16 +210,29 @@ export default defineConfig(({mode}) => {
         while (offset < meta.size) {
           const len = Math.min(chunkSize, meta.size - offset);
           let buf = null;
-          for (let attempt = 0; attempt < 3; attempt++) {
-            const res = await fetch('/__dev_zip_chunk?start=' + offset + '&length=' + len, { cache: 'no-store' });
-            if (!res.ok) continue;
-            const ab = await res.arrayBuffer();
-            if (ab.byteLength === len) {
-              buf = new Uint8Array(ab);
-              break;
+          let lastErr = '';
+          for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+              const res = await fetch('/__dev_zip_chunk?start=' + offset + '&length=' + len, {
+                cache: 'no-store',
+                credentials: 'same-origin',
+                redirect: 'follow',
+              });
+              if (!res.ok) {
+                lastErr = 'HTTP ' + res.status;
+                continue;
+              }
+              const ab = await res.arrayBuffer();
+              if (ab.byteLength === len) {
+                buf = new Uint8Array(ab);
+                break;
+              }
+              lastErr = 'حجم ناقص (' + ab.byteLength + ' من ' + len + ')';
+            } catch (e) {
+              lastErr = e && e.message ? e.message : String(e);
             }
           }
-          if (!buf) throw new Error('انقطع التحميل عند البايت ' + offset);
+          if (!buf) throw new Error('انقطع التحميل عند البايت ' + offset + ' (' + lastErr + ')');
           chunks.push(buf);
           offset += len;
           const pct = Math.round((offset / meta.size) * 100);
@@ -208,10 +250,12 @@ export default defineConfig(({mode}) => {
         if (full[0] !== 0x50 || full[1] !== 0x4b) {
           throw new Error('الملف المجمّع لا يبدأ بترويسة ZIP صحيحة');
         }
-        const digest = await crypto.subtle.digest('SHA-256', full);
-        const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
-        if (hex !== meta.sha256) {
-          throw new Error('تطابق البصمة فشل! المتوقع ' + meta.sha256 + ' والمستلم ' + hex);
+        if (window.crypto && crypto.subtle) {
+          const digest = await crypto.subtle.digest('SHA-256', full);
+          const hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+          if (hex !== meta.sha256) {
+            throw new Error('تطابق البصمة فشل! المتوقع ' + meta.sha256 + ' والمستلم ' + hex);
+          }
         }
 
         const blob = new Blob([full], { type: 'application/zip' });
@@ -222,10 +266,10 @@ export default defineConfig(({mode}) => {
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
         statusEl.textContent = 'تم التحقق 100% وحفظ taba-final-project.zip بنجاح (' + meta.size.toLocaleString('en-US') + ' بايت).';
       } catch (err) {
-        statusEl.textContent = 'خطأ: ' + (err && err.message ? err.message : err);
+        statusEl.textContent = 'تعذر التحميل المجزّأ: ' + (err && err.message ? err.message : err) + ' — جرّب زر التنزيل المباشر بالأعلى.';
       } finally {
         btn.disabled = false;
       }

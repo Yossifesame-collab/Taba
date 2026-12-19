@@ -151,7 +151,7 @@ async function main() {
     console.log('[PASS] 3. Product media size guard enforces <=750KB combined limit cleanly.');
   }
 
-  // 4. Founding year consistency (2008 only, zero 2007 drift)
+  // 4. Founding year consistency (2007 only, zero stale 2008 drift)
   {
     const filesToCheck = [
       'index.html',
@@ -166,9 +166,9 @@ async function main() {
     ];
     for (const rel of filesToCheck) {
       const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
-      assert.equal(content.includes('2007'), false, `${rel} must not contain stale year 2007`);
+      assert.equal(content.includes('2008'), false, `${rel} must not contain stale year 2008`);
     }
-    console.log('[PASS] 4. Founding year 2008 unified across storefront, admin defaults, and SEO JSON-LD.');
+    console.log('[PASS] 4. Founding year 2007 unified across storefront, admin defaults, and SEO JSON-LD.');
   }
 
   // 5. Security rules, blueprint, listener scoping, product_pricing schema & settings serialization
@@ -248,11 +248,11 @@ async function main() {
 
   // 7. Catalog & Price Isolation Migration Safety + Idempotency
   {
-    // Unrelated product codes / prices / counts containing 2007 or 18 must NEVER be corrupted
-    assert.equal(upgradeAnniversary18To19('منتج كود 2007 بسعر 180 ج.م - 18 قطعة'), 'منتج كود 2007 بسعر 180 ج.م - 18 قطعة');
-    assert.equal(upgradeAnniversary18To19('منذ 2007 وحتى الآن'), 'منذ 2008 وحتى الآن');
-    assert.equal(upgradeAnniversary18To19('منذ عام ٢٠٠٧ و18 عامًا من الثقة'), 'منذ عام ٢٠٠٨ و19 عامًا من الثقة');
-    assert.equal(upgradeAnniversary18To19('© 2007 - ١٨ سنة خبرة'), '© 2008 - ١٩ سنة خبرة');
+    // Unrelated product codes / prices / counts containing 2008 or 18 must NEVER be corrupted
+    assert.equal(upgradeAnniversary18To19('منتج كود 2008 بسعر 180 ج.م - 18 قطعة'), 'منتج كود 2008 بسعر 180 ج.م - 18 قطعة');
+    assert.equal(upgradeAnniversary18To19('منذ 2008 وحتى الآن'), 'منذ 2007 وحتى الآن');
+    assert.equal(upgradeAnniversary18To19('منذ عام ٢٠٠٨ و18 عامًا من الثقة'), 'منذ عام ٢٠٠٧ و19 عامًا من الثقة');
+    assert.equal(upgradeAnniversary18To19('© 2008 - ١٨ سنة خبرة'), '© 2007 - ١٩ سنة خبرة');
 
     const simProducts = [
       { ...INITIAL_PRODUCTS[0], id: 'prod-3', internalPrice: 52 },
@@ -262,22 +262,22 @@ async function main() {
       {
         ...INITIAL_BANNERS[0],
         id: 'ban-legacy',
-        title: 'أهلًا بكم منذ 2007',
+        title: 'أهلًا بكم منذ 2008',
         subtitle: 'على مدار 18 عامًا معكم',
       },
       {
         ...INITIAL_BANNERS[1],
         id: 'ban-numeric',
-        title: 'عرض موديل 2007 المميز',
+        title: 'عرض موديل 2008 المميز',
         subtitle: 'خصم 18% على عبوة 18 قطعة',
       },
     ];
     const simSettings = {
       ...INITIAL_SETTINGS,
-      splashSubtitle: 'على مدار 18 عامًا منذ 2007 من الثقة',
+      splashSubtitle: 'على مدار 18 عامًا منذ 2008 من الثقة',
       copy: {
         ...INITIAL_SETTINGS.copy,
-        copyrightText: '18 عامًا من الثقة منذ 2007',
+        copyrightText: '18 عامًا من الثقة منذ 2008',
       },
       theme: {
         ...INITIAL_SETTINGS.theme,
@@ -298,7 +298,7 @@ async function main() {
     assert.equal(plan1.hasUpdates, true);
     assert.equal(plan1.bannersToUpsert.length, 1, 'Only ban-legacy should update; ban-numeric must be untouched');
     assert.equal(plan1.bannersToUpsert[0].id, 'ban-legacy');
-    assert.equal(plan1.bannersToUpsert[0].title, 'أهلًا بكم منذ 2008');
+    assert.equal(plan1.bannersToUpsert[0].title, 'أهلًا بكم منذ 2007');
     assert.deepEqual(
       plan1.pricingToCreate.map((x) => x.id),
       ['prod-8'],

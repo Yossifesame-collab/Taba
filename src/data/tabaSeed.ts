@@ -280,8 +280,8 @@ export const INITIAL_BANNERS: Banner[] = [
   {
     id: 'ban-2',
     title: '19 سنة من الثقة.. شكرًا لوجودكم معانا',
-    subtitle: 'منذ 2008 ومعرض طابا يخدم الأسرة المصرية بتوفير كل احتياجات البيت تحت سقف واحد.',
-    badgeText: '19 عامًا من الثقة (منذ 2008)',
+    subtitle: 'منذ 2007 ومعرض طابا يخدم الأسرة المصرية بتوفير كل احتياجات البيت تحت سقف واحد.',
+    badgeText: '19 عامًا من الثقة (منذ 2007)',
     ctaText: 'اكتشف ترشيحات طابا',
     sortOrder: 2,
     slideDurationSec: 5,
@@ -622,14 +622,14 @@ export const INITIAL_SETTINGS: StoreSettings = {
   storeLocation: 'القناطر الخيرية',
   brandLogoUrl: '/assets/aistudio/IMG_0035_58f5bab1.jpeg',
   aboutUsText:
-    'منذ عام 2008 ومعرض طابا يضع ثقة الأسرة المصرية في المقام الأول على مدار 19 عامًا من العمل والالتزام.\nنوفر لك كل احتياجات البيت تحت سقف واحد من الورقيات والمنظفات والمساحيق والبلاستيك والأدوات المنزلية والعناية الشخصية.\nرسالتنا هي تقديم منتجات مضمونة بأفضل جودة وتنوع مستمر مع مراجعة الأسعار النهائية بدقة عبر فريق المبيعات وتوصيل سريع حتى باب بيتك.',
+    'منذ عام 2007 ومعرض طابا يضع ثقة الأسرة المصرية في المقام الأول على مدار 19 عامًا من العمل والالتزام.\nنوفر لك كل احتياجات البيت تحت سقف واحد من الورقيات والمنظفات والمساحيق والبلاستيك والأدوات المنزلية والعناية الشخصية.\nرسالتنا هي تقديم منتجات مضمونة بأفضل جودة وتنوع مستمر مع مراجعة الأسعار النهائية بدقة عبر فريق المبيعات وتوصيل سريع حتى باب بيتك.',
   homeSectionOrder: ['newest', 'mostRequested', 'featured'],
   allowCustomerOrderEdit: true,
   allowCustomerOrderCancel: true,
   allowProductReviews: true,
   splashEnabled: true,
   splashTitle: 'شكرًا لثقتكم بنا',
-  splashSubtitle: 'على مدار 19 عامًا منذ 2008 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.',
+  splashSubtitle: 'على مدار 19 عامًا منذ 2007 من الثقة.. ونعدكم دائمًا بالأفضل. طابا الأقرب ليك.',
   splashButtonText: 'أكمل التسوق',
   socialLinks: {
     websiteUrl: 'https://taba-store.com',
@@ -666,7 +666,7 @@ export const INITIAL_SETTINGS: StoreSettings = {
   copy: {
     headerMotto: 'طابا ... دايمًا الأقرب ليك',
     footerMotto: 'طابا ... دايمًا معاك',
-    copyrightText: '19 عامًا من الثقة منذ 2008 · جميع الحقوق محفوظة',
+    copyrightText: '19 عامًا من الثقة منذ 2007 · جميع الحقوق محفوظة',
     searchPlaceholder: 'ابحث عن منتج (ورقيات، مساحيق، منظفات، بلاستيك...)',
     allCategoryLabel: 'الكل',
     specialOffersTileLabel: 'عروض خاصة',

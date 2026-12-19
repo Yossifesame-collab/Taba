@@ -1753,7 +1753,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [useLiveCatalogListeners, refreshStorefrontCatalog, persistSnapshotToLocalCatalog]);
 
-  // Persist 18 -> 19 / 2007 -> 2008 copy cleanup & legacy price isolation once when authorized staff signs in
+  // Persist 18 -> 19 / 2008 -> 2007 copy cleanup & legacy price isolation once when authorized staff signs in
   useEffect(() => {
     if (!currentStaff || hasUpgraded18To19Ref.current) return;
     const canEditHomepage =
@@ -4415,7 +4415,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }): Promise<{ ok: boolean; error?: string }> => {
     const checked = validateMissingProductPayload(payload);
     if (!checked.ok) {
-      return { ok: false, error: checked.error };
+      return { ok: false, error: 'error' in checked ? checked.error : 'بيانات الطلب غير مكتملة.' };
     }
 
     const fingerprint = computeMissingProductFingerprint(

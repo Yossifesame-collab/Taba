@@ -130,10 +130,10 @@ async function main() {
     assert.equal(dryPlan1.pricingToCreate.length, expectedExposedPrices);
     assert.equal(dryPlan1.productIdsToScrubPrice.length, expectedExposedPrices);
     assert.equal(dryPlan1.hasUpdates, expectedExposedPrices > 0 || dryPlan1.bannersToUpsert.length > 0 || dryPlan1.settingsCopyMigrated);
-    assert.equal(dryPlan1.nextSettings?.splashSubtitle.includes('2007'), false);
-    assert.equal(dryPlan1.nextSettings?.copy.copyrightText.includes('2007'), false);
-    assert.equal(dryPlan1.nextSettings?.splashSubtitle.includes('2008'), true);
-    assert.equal(dryPlan1.nextSettings?.copy.copyrightText.includes('2008'), true);
+    assert.equal(dryPlan1.nextSettings?.splashSubtitle.includes('2008'), false);
+    assert.equal(dryPlan1.nextSettings?.copy.copyrightText.includes('2008'), false);
+    assert.equal(dryPlan1.nextSettings?.splashSubtitle.includes('2007'), true);
+    assert.equal(dryPlan1.nextSettings?.copy.copyrightText.includes('2007'), true);
     assert.equal(dryPlan1.nextSettings?.whatsappNumber, settings.whatsappNumber);
     assert.equal(dryPlan1.nextSettings?.brandLogoUrl, settings.brandLogoUrl);
 
@@ -167,7 +167,7 @@ async function main() {
       `       Restore Check: valid=${report.valid}, notices=${report.warnings.length} (missing orders/coupons expected for unauthenticated public snapshot)`
     );
     console.log(
-      `       Migration Dry-Run on Live Snapshot: run1 creates ${dryPlan1.pricingToCreate.length} product_pricing docs (${dryPlan1.pricingToCreate.map((x) => `${x.id}=${x.internalPrice}`).join(', ')}) + updates 2007->2008 copy; run2 ops=0 (100% idempotent).`
+      `       Migration Dry-Run on Live Snapshot: run1 creates ${dryPlan1.pricingToCreate.length} product_pricing docs (${dryPlan1.pricingToCreate.map((x) => `${x.id}=${x.internalPrice}`).join(', ')}) + updates 2008->2007 copy; run2 ops=0 (100% idempotent).`
     );
   } finally {
     await deleteApp(app).catch(() => {});

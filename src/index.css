@@ -38,6 +38,354 @@
   animation: tabaFadeUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+/* Splash Screen — Silk Waves, Glass Bubbles, Light Beam & Water Ripple (GPU-only) */
+@keyframes tabaSplashCurtainIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes tabaSplashCurtainOut {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -4vh, 0) scale(1.04);
+  }
+}
+
+@keyframes tabaSplashAuroraShift {
+  0% {
+    transform: translate3d(-4%, -3%, 0) scale(1.04) rotate(0deg);
+  }
+  50% {
+    transform: translate3d(5%, 4%, 0) scale(1.12) rotate(3deg);
+  }
+  100% {
+    transform: translate3d(-2%, 6%, 0) scale(1.06) rotate(-2deg);
+  }
+}
+
+@keyframes tabaSplashWaveScroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+@keyframes tabaSplashBeamSweep {
+  0% {
+    transform: translate3d(-120%, -15%, 0) rotate(-18deg);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.45;
+  }
+  55% {
+    opacity: 0.18;
+  }
+  100% {
+    transform: translate3d(180%, 15%, 0) rotate(-18deg);
+    opacity: 0;
+  }
+}
+
+@keyframes tabaSplashRipple {
+  0% {
+    transform: translate3d(-50%, -50%, 0) scale(0.42);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.55;
+  }
+  100% {
+    transform: translate3d(-50%, -50%, 0) scale(1.95);
+    opacity: 0;
+  }
+}
+
+@keyframes tabaSplashBubbleRise {
+  0% {
+    transform: translate3d(0, 12vh, 0) scale(0.65);
+    opacity: 0;
+  }
+  12% {
+    opacity: var(--bubble-opacity, 0.55);
+  }
+  50% {
+    transform: translate3d(var(--bubble-sway, 16px), -44vh, 0) scale(1);
+    opacity: var(--bubble-opacity, 0.55);
+  }
+  88% {
+    opacity: calc(var(--bubble-opacity, 0.55) * 0.65);
+  }
+  100% {
+    transform: translate3d(calc(var(--bubble-sway, 16px) * -0.6), -108vh, 0) scale(1.08);
+    opacity: 0;
+  }
+}
+
+@keyframes tabaSplashLogoDrop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -24px, 0) scale(0.84);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, 3px, 0) scale(1.025);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes tabaSplashHaloBreath {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.08);
+    opacity: 0.85;
+  }
+}
+
+@keyframes tabaSplashSheen {
+  0% {
+    transform: translate3d(-180%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+  10% {
+    opacity: 0.78;
+  }
+  38% {
+    transform: translate3d(280%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(280%, 0, 0) skewX(-24deg);
+    opacity: 0;
+  }
+}
+
+@keyframes tabaSplashBtnShimmer {
+  0% {
+    transform: translate3d(-160%, 0, 0) skewX(-20deg);
+  }
+  36%, 100% {
+    transform: translate3d(280%, 0, 0) skewX(-20deg);
+  }
+}
+
+@keyframes tabaSplashRuleExpand {
+  from {
+    transform: scaleX(0);
+    opacity: 0;
+  }
+  to {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+
+@keyframes tabaSplashRevealUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 18px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.taba-splash-in {
+  animation: tabaSplashCurtainIn 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.taba-splash-out {
+  animation: tabaSplashCurtainOut 0.4s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+.taba-splash-aurora {
+  animation: tabaSplashAuroraShift 15s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.taba-splash-aurora-rev {
+  animation: tabaSplashAuroraShift 19s ease-in-out infinite alternate-reverse;
+  will-change: transform;
+}
+
+.taba-splash-beam {
+  animation: tabaSplashBeamSweep 7.5s cubic-bezier(0.25, 0.1, 0.25, 1) 0.4s infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-wave-1 {
+  animation: tabaSplashWaveScroll 16s linear infinite;
+  will-change: transform;
+}
+
+.taba-splash-wave-2 {
+  animation: tabaSplashWaveScroll 23s linear infinite reverse;
+  will-change: transform;
+}
+
+.taba-splash-wave-3 {
+  animation: tabaSplashWaveScroll 30s linear infinite;
+  will-change: transform;
+}
+
+.taba-splash-ripple-1 {
+  animation: tabaSplashRipple 3.8s cubic-bezier(0.16, 1, 0.3, 1) 0.32s infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-ripple-2 {
+  animation: tabaSplashRipple 3.8s cubic-bezier(0.16, 1, 0.3, 1) 1.58s infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-bubble {
+  animation-name: tabaSplashBubbleRise;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-logo-in {
+  animation: tabaSplashLogoDrop 0.72s cubic-bezier(0.16, 1, 0.3, 1) 0.1s both;
+}
+
+.taba-splash-halo {
+  animation: tabaSplashHaloBreath 4.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-sheen {
+  animation: tabaSplashSheen 4.8s cubic-bezier(0.25, 0.1, 0.25, 1) 0.95s infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-btn-shimmer {
+  animation: tabaSplashBtnShimmer 3.8s cubic-bezier(0.25, 0.1, 0.25, 1) 1.2s infinite;
+  will-change: transform;
+}
+
+.taba-splash-rule {
+  animation: tabaSplashRuleExpand 0.65s cubic-bezier(0.16, 1, 0.3, 1) 0.2s both;
+}
+
+.taba-splash-rise-1 {
+  animation: tabaSplashRevealUp 0.56s cubic-bezier(0.16, 1, 0.3, 1) 0.14s both;
+}
+
+.taba-splash-rise-2 {
+  animation: tabaSplashRevealUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.3s both;
+}
+
+.taba-splash-rise-3 {
+  animation: tabaSplashRevealUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.4s both;
+}
+
+.taba-splash-rise-4 {
+  animation: tabaSplashRevealUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.5s both;
+}
+
+@keyframes tabaSplashSparkle {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(0.35) rotate(0deg);
+    opacity: 0;
+  }
+  50% {
+    transform: translate3d(0, -6px, 0) scale(1) rotate(90deg);
+    opacity: 0.92;
+  }
+}
+
+@keyframes tabaSplashTissueDrift {
+  0% {
+    transform: translate3d(-12vw, 6px, 0) rotate(-14deg);
+    opacity: 0;
+  }
+  15% {
+    opacity: var(--wisp-opacity, 0.24);
+  }
+  50% {
+    transform: translate3d(38vw, -16px, 0) rotate(8deg);
+    opacity: var(--wisp-opacity, 0.24);
+  }
+  85% {
+    opacity: var(--wisp-opacity, 0.24);
+  }
+  100% {
+    transform: translate3d(108vw, 10px, 0) rotate(-10deg);
+    opacity: 0;
+  }
+}
+
+@keyframes tabaSplashGeoOrbit {
+  0% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+  50% {
+    transform: translate3d(10px, -12px, 0) rotate(14deg) scale(1.04);
+  }
+  100% {
+    transform: translate3d(0, 0, 0) rotate(0deg) scale(1);
+  }
+}
+
+@keyframes tabaSplashBubblePop {
+  0% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  65% {
+    transform: scale(1.55);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scale(1.85);
+    opacity: 0;
+  }
+}
+
+.taba-splash-sparkle {
+  animation-name: tabaSplashSparkle;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-tissue {
+  animation-name: tabaSplashTissueDrift;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform, opacity;
+}
+
+.taba-splash-geo {
+  animation-name: tabaSplashGeoOrbit;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  will-change: transform;
+}
+
+.taba-splash-bubble-pop {
+  animation: tabaSplashBubblePop 0.34s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  pointer-events: none;
+}
+
 .taba-interactive {
   transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 0.2s cubic-bezier(0.22, 1, 0.36, 1),

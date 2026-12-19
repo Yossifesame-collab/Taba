@@ -950,7 +950,7 @@ export const AdminHomepage: React.FC = () => {
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  الرسالة الترحيبية (الذكرى الـ 19 منذ 2008)
+                  الرسالة الترحيبية (الذكرى الـ 19 منذ 2007)
                 </label>
                 <input
                   type="text"
@@ -1004,19 +1004,6 @@ export const AdminHomepage: React.FC = () => {
                   onChange={(e) =>
                     updateSettings({
                       socialLinks: { ...settings.socialLinks, facebookUrl: e.target.value },
-                    })
-                  }
-                  className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">رابط ماسنجر</label>
-                <input
-                  type="url"
-                  value={settings.socialLinks.messengerUrl}
-                  onChange={(e) =>
-                    updateSettings({
-                      socialLinks: { ...settings.socialLinks, messengerUrl: e.target.value },
                     })
                   }
                   className="w-full rounded-lg border border-slate-200 px-3 py-2 text-xs"

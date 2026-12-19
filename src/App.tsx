@@ -30,7 +30,7 @@ function setOrUpdateCanonical(href: string): void {
 
 const OFFICIAL_SITE_ORIGIN = 'https://taba-store.com';
 const DEFAULT_SEO_DESCRIPTION =
-  'معرض طابا — كل احتياجات بيتك في مكان واحد منذ 2008. ورقيات، منظفات ومساحيق، بلاستيك، أدوات منزلية، وعناية شخصية مع توصيل سريع ودفع عند الاستلام.';
+  'معرض طابا — كل احتياجات بيتك في مكان واحد منذ 2007. ورقيات، منظفات ومساحيق، بلاستيك، أدوات منزلية، وعناية شخصية مع توصيل سريع ودفع عند الاستلام.';
 
 function resolveConfiguredSiteOrigin(): string {
   const envUrl =

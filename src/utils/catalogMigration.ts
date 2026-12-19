@@ -36,21 +36,21 @@ export function normalizeTimeHHMM(val: unknown, fallback: string): string {
   return fallback;
 }
 
-const LEGACY_YEAR_STR = String.fromCharCode(50, 48, 48, 55);
+const LEGACY_YEAR_STR = '2008';
 const LEGACY_FOUNDING_CONTEXT_RE = new RegExp(
   '((?:منذ|عام|سنة|تأسس|تاسس|since|©)\\s*(?:عام\\s*)?)' + LEGACY_YEAR_STR + '([^0-9]|$)',
   'gi'
 );
 const LEGACY_FOUNDING_AR_CONTEXT_RE =
-  /((?:منذ|عام|سنة|تأسس|تاسس)\s*(?:عام\s*)?)٢٠٠٧([^٠-٩]|$)/g;
+  /((?:منذ|عام|سنة|تأسس|تاسس)\s*(?:عام\s*)?)٢٠٠٨([^٠-٩]|$)/g;
 
 export function upgradeAnniversary18To19(text?: string): string | undefined {
   if (typeof text !== 'string') return text;
   return text
     .replace(/18(\s*(?:سنة|سنه|سنين|عامًا|عاما|عاماً|عام))/g, '19$1')
     .replace(/١٨(\s*(?:سنة|سنه|سنين|عامًا|عاما|عاماً|عام))/g, '١٩$1')
-    .replace(LEGACY_FOUNDING_CONTEXT_RE, '$12008$2')
-    .replace(LEGACY_FOUNDING_AR_CONTEXT_RE, '$1٢٠٠٨$2');
+    .replace(LEGACY_FOUNDING_CONTEXT_RE, '$12007$2')
+    .replace(LEGACY_FOUNDING_AR_CONTEXT_RE, '$1٢٠٠٧$2');
 }
 
 export function normalizeBannerCopy(banner: Banner): Banner {

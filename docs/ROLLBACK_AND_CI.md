@@ -38,7 +38,10 @@ npm run verify:all
 
 ```bash
 npm run build
-npx firebase deploy --project gen-lang-client-0548729228 --only firestore:rules,hosting
+# الاستضافة (Hosting) على مشروع taba-store فقط
+npx firebase-tools deploy --config firebase.json --project taba-store --only hosting
+# قواعد Firestore فقط على مشروع البيانات gen-lang-client-0548729228
+npx firebase-tools deploy --config firebase.json --project gen-lang-client-0548729228 --only firestore:rules
 ```
 
 ### ب) نشر قواعد Storage (فقط في حال تفعيل Storage على Blaze مستقبلاً):
@@ -53,7 +56,7 @@ npx firebase deploy --project gen-lang-client-0548729228 --only storage
 ### الطبقة 1: الرجوع الفوري لواجهة الموقع (`Firebase Hosting`)
 يعيد توجيه الدومين مباشرة إلى الإصدار المستقر السابق خلال ثوانٍ دون إعادة بناء:
 ```bash
-npx firebase hosting:rollback --project gen-lang-client-0548729228
+npx firebase-tools hosting:rollback --project taba-store
 ```
 أو عبر Firebase Console:
 `Hosting -> Release history -> اختر آخر نسخة مستقرة -> Rollback`.
@@ -90,6 +93,6 @@ npx firebase hosting:rollback --project gen-lang-client-0548729228
    git revert <BAD_COMMIT_HASH>
    npm run verify:all
    npm run build
-   npx firebase deploy --project gen-lang-client-0548729228 --only hosting
+   npx firebase-tools deploy --config firebase.json --project taba-store --only hosting
    ```
 4. *(خيار مؤسسي إضافي على خطة Blaze فقط)*: تفعيل **Firestore PITR** (استعادة لأي دقيقة خلال 7 أيام) أو جدولة `gcloud firestore exports` إلى Cloud Storage.

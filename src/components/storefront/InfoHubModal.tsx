@@ -310,7 +310,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                 <div className="text-center sm:text-right space-y-1.5">
                   <div className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-200">
                     <Award className="w-4 h-4" />
-                    <span>19 عامًا من الثقة منذ 2008</span>
+                    <span>19 عامًا من الثقة منذ 2007</span>
                   </div>
                   <h3 className="text-xl font-extrabold">معرض طابا — كل احتياجات بيتك في مكان واحد</h3>
                   <p className="text-xs sm:text-sm text-white/90">{settings.storeTagline}</p>

@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { BellRing, Check, Eye, Heart, Share2, ShoppingBag } from 'lucide-react';
-import { motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
@@ -13,7 +12,7 @@ interface ProductCardProps {
   onQuickAddFeedback?: (productName: string) => void;
 }
 
-export const ProductCard: React.FC<ProductCardProps> = ({
+const ProductCardInner: React.FC<ProductCardProps> = ({
   product,
   onOpenDetail,
   onQuickView,
@@ -74,11 +73,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({
       : 'text-[#d9273e]';
 
   return (
-    <motion.article
-      whileHover={{ y: -3 }}
-      transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+    <article
       onClick={() => onOpenDetail(product)}
-      className={`group ${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] shadow-[0_7px_22px_rgba(20,45,90,0.055)] overflow-hidden flex flex-col justify-between transition-shadow duration-200 hover:shadow-[0_14px_28px_rgba(20,45,90,0.12)] cursor-pointer`}
+      className={`group ${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] shadow-[0_7px_22px_rgba(20,45,90,0.055)] overflow-hidden flex flex-col justify-between transition-transform duration-150 hover:-translate-y-0.5 hover:shadow-[0_12px_24px_rgba(20,45,90,0.1)] cursor-pointer`}
     >
       <div>
         <div className="relative h-[170px] sm:h-[195px] bg-white dark:bg-[#131d35] border-b border-[#e7ecf5] dark:border-[#29365a] overflow-hidden p-2.5 flex items-center justify-center">
@@ -198,6 +195,8 @@ export const ProductCard: React.FC<ProductCardProps> = ({
           )}
         </button>
       </div>
-    </motion.article>
+    </article>
   );
 };
+
+export const ProductCard = React.memo(ProductCardInner);

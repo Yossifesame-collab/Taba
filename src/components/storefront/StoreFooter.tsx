@@ -118,7 +118,7 @@ export const StoreFooter: React.FC<StoreFooterProps> = ({
                 onClick={() => onOpenInfoHub('about')}
                 className="hover:text-white hover:underline cursor-pointer"
               >
-                من نحن (قصة معرض طابا منذ 2008)
+                من نحن (قصة معرض طابا منذ 2007)
               </button>
             </li>
             <li>
@@ -218,16 +218,6 @@ export const StoreFooter: React.FC<StoreFooterProps> = ({
                 className="px-3 py-1.5 rounded-full bg-[#1877f2] hover:opacity-90 text-white text-xs font-bold"
               >
                 فيسبوك
-              </a>
-            )}
-            {settings.socialLinks.messengerUrl && (
-              <a
-                href={settings.socialLinks.messengerUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-3 py-1.5 rounded-full bg-[#0084ff] hover:opacity-90 text-white text-xs font-bold"
-              >
-                ماسنجر
               </a>
             )}
             {settings.socialLinks.instagramUrl && (

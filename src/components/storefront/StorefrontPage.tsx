@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
   BellRing,
@@ -42,20 +42,42 @@ import { resolveSiteTheme } from '../../utils/themePresets';
 import { getSmartAlternatives, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 import { BannerCarousel } from './BannerCarousel';
-import { CartDrawer } from './CartDrawer';
-import { FavoritesDrawer } from './FavoritesDrawer';
-import { GuideVideoModal } from './GuideVideoModal';
-import { InfoHubModal, InfoHubTab } from './InfoHubModal';
-import { MissingProductModal } from './MissingProductModal';
-import { OffersModal } from './OffersModal';
-import { OrderTrackingModal } from './OrderTrackingModal';
+import { InfoHubTab } from './InfoHubModal';
 import { ProductCard } from './ProductCard';
-import { ProductDetailModal } from './ProductDetailModal';
-import { ProductFullPage } from './ProductFullPage';
-import { SiteFeedbackModal } from './SiteFeedbackModal';
 import { SplashOverlay } from './SplashOverlay';
 import { StoreFooter } from './StoreFooter';
 import { StoreHeader } from './StoreHeader';
+
+const CartDrawer = React.lazy(() =>
+  import('./CartDrawer').then((m) => ({ default: m.CartDrawer }))
+);
+const FavoritesDrawer = React.lazy(() =>
+  import('./FavoritesDrawer').then((m) => ({ default: m.FavoritesDrawer }))
+);
+const GuideVideoModal = React.lazy(() =>
+  import('./GuideVideoModal').then((m) => ({ default: m.GuideVideoModal }))
+);
+const InfoHubModal = React.lazy(() =>
+  import('./InfoHubModal').then((m) => ({ default: m.InfoHubModal }))
+);
+const MissingProductModal = React.lazy(() =>
+  import('./MissingProductModal').then((m) => ({ default: m.MissingProductModal }))
+);
+const OffersModal = React.lazy(() =>
+  import('./OffersModal').then((m) => ({ default: m.OffersModal }))
+);
+const OrderTrackingModal = React.lazy(() =>
+  import('./OrderTrackingModal').then((m) => ({ default: m.OrderTrackingModal }))
+);
+const ProductDetailModal = React.lazy(() =>
+  import('./ProductDetailModal').then((m) => ({ default: m.ProductDetailModal }))
+);
+const ProductFullPage = React.lazy(() =>
+  import('./ProductFullPage').then((m) => ({ default: m.ProductFullPage }))
+);
+const SiteFeedbackModal = React.lazy(() =>
+  import('./SiteFeedbackModal').then((m) => ({ default: m.SiteFeedbackModal }))
+);
 
 export const StorefrontPage: React.FC = () => {
   const {
@@ -498,14 +520,18 @@ export const StorefrontPage: React.FC = () => {
           </div>
         </div>
 
-        <OrderTrackingModal
-          isOpen={isTrackingOpen}
-          initialOrderNumber={trackingPrefill.orderNumber}
-          initialPhone={trackingPrefill.phone}
-          initialTrackingSecret={trackingPrefill.trackingSecret}
-          onClose={() => setIsTrackingOpen(false)}
-          onOpenCart={() => {}}
-        />
+        {isTrackingOpen && (
+          <Suspense fallback={null}>
+            <OrderTrackingModal
+              isOpen={isTrackingOpen}
+              initialOrderNumber={trackingPrefill.orderNumber}
+              initialPhone={trackingPrefill.phone}
+              initialTrackingSecret={trackingPrefill.trackingSecret}
+              onClose={() => setIsTrackingOpen(false)}
+              onOpenCart={() => {}}
+            />
+          </Suspense>
+        )}
       </div>
     );
   }
@@ -567,12 +593,20 @@ export const StorefrontPage: React.FC = () => {
 
       <main className="flex-1">
         {activeFullProduct ? (
-          <ProductFullPage
-            product={activeFullProduct}
-            onBack={closeFullProductPage}
-            onOpenCart={() => setIsCartOpen(true)}
-            onSelectProduct={openFullProductPage}
-          />
+          <Suspense
+            fallback={
+              <div className="py-20 text-center text-sm font-bold text-slate-500 dark:text-slate-300">
+                جاري تحميل تفاصيل المنتج...
+              </div>
+            }
+          >
+            <ProductFullPage
+              product={activeFullProduct}
+              onBack={closeFullProductPage}
+              onOpenCart={() => setIsCartOpen(true)}
+              onSelectProduct={openFullProductPage}
+            />
+          </Suspense>
         ) : (
           <>
         {/* Live Customer Order Status Updates Banner */}
@@ -1112,7 +1146,7 @@ export const StorefrontPage: React.FC = () => {
                 <Info className={`w-6 h-6 ${resolvedTheme.primaryText}`} />
                 <div className="text-xs sm:text-sm font-bold">من نحن</div>
                 <p className="text-[11px] text-[#69758d] dark:text-[#9aa8c7]">
-                  19 عامًا منذ 2008
+                  19 عامًا منذ 2007
                 </p>
               </button>
 
@@ -1231,81 +1265,101 @@ export const StorefrontPage: React.FC = () => {
         onOpenSiteFeedback={() => setIsSiteFeedbackOpen(true)}
       />
 
-      <ProductDetailModal
-        product={selectedProduct}
-        onClose={() => setSelectedProduct(null)}
-        onOpenCart={() => setIsCartOpen(true)}
-        onOpenFullPage={openFullProductPage}
-      />
+      <Suspense fallback={null}>
+        {selectedProduct && (
+          <ProductDetailModal
+            product={selectedProduct}
+            onClose={() => setSelectedProduct(null)}
+            onOpenCart={() => setIsCartOpen(true)}
+            onOpenFullPage={openFullProductPage}
+          />
+        )}
 
-      <CartDrawer
-        isOpen={isCartOpen}
-        onClose={() => setIsCartOpen(false)}
-        onOpenTrackingWithOrder={(orderNumber, phone, trackingSecret) => {
-          setTrackingPrefill({ orderNumber, phone, trackingSecret });
-          setIsTrackingOpen(true);
-        }}
-      />
+        {isCartOpen && (
+          <CartDrawer
+            isOpen={isCartOpen}
+            onClose={() => setIsCartOpen(false)}
+            onOpenTrackingWithOrder={(orderNumber, phone, trackingSecret) => {
+              setTrackingPrefill({ orderNumber, phone, trackingSecret });
+              setIsTrackingOpen(true);
+            }}
+          />
+        )}
 
-      <FavoritesDrawer
-        isOpen={isFavoritesOpen}
-        onClose={() => setIsFavoritesOpen(false)}
-        onSelectProduct={openFullProductPage}
-      />
+        {isFavoritesOpen && (
+          <FavoritesDrawer
+            isOpen={isFavoritesOpen}
+            onClose={() => setIsFavoritesOpen(false)}
+            onSelectProduct={openFullProductPage}
+          />
+        )}
 
-      <OrderTrackingModal
-        isOpen={isTrackingOpen}
-        initialOrderNumber={trackingPrefill.orderNumber}
-        initialPhone={trackingPrefill.phone}
-        initialTrackingSecret={trackingPrefill.trackingSecret}
-        onClose={() => setIsTrackingOpen(false)}
-        onOpenCart={() => setIsCartOpen(true)}
-        onOpenReturnForm={(ordNum, ph) =>
-          setInfoHubState({ open: true, tab: 'returns', orderNum: ordNum, phone: ph })
-        }
-      />
+        {isTrackingOpen && (
+          <OrderTrackingModal
+            isOpen={isTrackingOpen}
+            initialOrderNumber={trackingPrefill.orderNumber}
+            initialPhone={trackingPrefill.phone}
+            initialTrackingSecret={trackingPrefill.trackingSecret}
+            onClose={() => setIsTrackingOpen(false)}
+            onOpenCart={() => setIsCartOpen(true)}
+            onOpenReturnForm={(ordNum, ph) =>
+              setInfoHubState({ open: true, tab: 'returns', orderNum: ordNum, phone: ph })
+            }
+          />
+        )}
 
-      <InfoHubModal
-        isOpen={infoHubState.open}
-        initialTab={infoHubState.tab}
-        prefillOrderNumber={infoHubState.orderNum}
-        prefillPhone={infoHubState.phone}
-        onClose={() => setInfoHubState((prev) => ({ ...prev, open: false }))}
-      />
+        {infoHubState.open && (
+          <InfoHubModal
+            isOpen={infoHubState.open}
+            initialTab={infoHubState.tab}
+            prefillOrderNumber={infoHubState.orderNum}
+            prefillPhone={infoHubState.phone}
+            onClose={() => setInfoHubState((prev) => ({ ...prev, open: false }))}
+          />
+        )}
 
-      <OffersModal
-        isOpen={isOffersOpen}
-        onClose={() => setIsOffersOpen(false)}
-        onOpenProduct={openFullProductPage}
-        onQuickAddFeedback={triggerAddToast}
-      />
+        {isOffersOpen && (
+          <OffersModal
+            isOpen={isOffersOpen}
+            onClose={() => setIsOffersOpen(false)}
+            onOpenProduct={openFullProductPage}
+            onQuickAddFeedback={triggerAddToast}
+          />
+        )}
 
-      <MissingProductModal
-        isOpen={missingProductState.open}
-        initialQuery={missingProductState.query}
-        initialMode={missingProductState.mode}
-        onClose={() => setMissingProductState((prev) => ({ ...prev, open: false }))}
-      />
+        {missingProductState.open && (
+          <MissingProductModal
+            isOpen={missingProductState.open}
+            initialQuery={missingProductState.query}
+            initialMode={missingProductState.mode}
+            onClose={() => setMissingProductState((prev) => ({ ...prev, open: false }))}
+          />
+        )}
 
-      <GuideVideoModal
-        isOpen={isGuideVideoOpen}
-        onClose={() => setIsGuideVideoOpen(false)}
-        onStartShopping={() => {
-          catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }}
-        onOpenTracking={() => {
-          setTrackingPrefill({ orderNumber: '', phone: '' });
-          setIsTrackingOpen(true);
-        }}
-        onOpenMissingProduct={() =>
-          setMissingProductState({ open: true, query: '', mode: 'both' })
-        }
-      />
+        {isGuideVideoOpen && (
+          <GuideVideoModal
+            isOpen={isGuideVideoOpen}
+            onClose={() => setIsGuideVideoOpen(false)}
+            onStartShopping={() => {
+              catalogAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            onOpenTracking={() => {
+              setTrackingPrefill({ orderNumber: '', phone: '' });
+              setIsTrackingOpen(true);
+            }}
+            onOpenMissingProduct={() =>
+              setMissingProductState({ open: true, query: '', mode: 'both' })
+            }
+          />
+        )}
 
-      <SiteFeedbackModal
-        isOpen={isSiteFeedbackOpen}
-        onClose={() => setIsSiteFeedbackOpen(false)}
-      />
+        {isSiteFeedbackOpen && (
+          <SiteFeedbackModal
+            isOpen={isSiteFeedbackOpen}
+            onClose={() => setIsSiteFeedbackOpen(false)}
+          />
+        )}
+      </Suspense>
 
       {/* Live Toast Feedback when adding products to Cart */}
       <AnimatePresence>

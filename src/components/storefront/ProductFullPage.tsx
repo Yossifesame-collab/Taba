@@ -754,7 +754,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
               <div className="rounded-xl bg-slate-50 dark:bg-[#16203a] p-2.5 space-y-1">
                 <Sparkles className="w-4 h-4 text-[#d9273e] mx-auto" />
                 <div className="text-[11px] font-bold text-slate-800 dark:text-slate-200">
-                  جودة طابا منذ 2008
+                  جودة طابا منذ 2007
                 </div>
               </div>
             </div>

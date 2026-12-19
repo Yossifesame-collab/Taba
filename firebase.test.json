@@ -10,8 +10,10 @@
     "ignore": [
       "firebase.json",
       "firebase.test.json",
+      "firebase-applet-config.json",
       "**/.*",
-      "**/node_modules/**"
+      "**/node_modules/**",
+      "backups/**"
     ],
     "rewrites": [
       {
