@@ -41,12 +41,53 @@ import {
   upgradeAnniversary18To19,
   verifyBackupPayload,
 } from '../src/utils/catalogMigration';
+import { STAGED_CATALOG_UPDATES } from '../src/data/catalogUpdateStaging';
 import {
+  CACHE_SCHEMA_VERSION,
+  PROTECTED_USER_STORAGE_KEYS,
+  buildFreshMetaUpdate,
+  resolveInitialBanners,
+  shouldRefreshFullCatalog,
+  shouldRevalidateLiveMeta,
+} from '../src/utils/cacheFreshness';
+import { TABA_WHATSAPP_INTL, TABA_WHATSAPP_LOCAL } from '../src/utils/whatsapp';
+import {
+  STANDARD_BAG_SIZE_OPTIONS,
+  TEMPORARILY_SKIPPED_STAGED_IDS,
+  computeOrderFingerprint,
+  filterAndSortAdminProducts,
+  formatProductSizeSummary,
+  getMissingStagedProducts,
+  getOrderItemKey,
+  getSizeSelectorLabel,
+  isBagOrSackCandidate,
+  isProductPublishedToStorefront,
+  matchesOrderItemTarget,
+  normalizeCatalogProductName,
+  requiresExplicitSizeSelection,
+  resolveLiveCategoryId,
+} from '../src/utils/productVariants';
+import {
+  ORDER_ITEM_CHUNK_SIZE,
+  ORDER_ITEM_MAX_COUNT,
+  buildOrderValidationPlan,
+} from '../src/utils/orderValidationChunks';
+import {
+  CONFIRMED_FOR_PREP_MARKER,
   MISSING_PRODUCT_LIMITS,
+  appendSuggestionBatchMarker,
+  buildConfirmedForPrepReply,
+  buildInstantPublishProductPayload,
   buildMissingProductNotes,
   buildPrefillProductFormState,
   computeMissingProductFingerprint,
+  extractSuggestionBatchInfo,
+  findPossibleCatalogMatches,
+  isConfirmedForPrep,
   normalizeMissingProductName,
+  parseMissingProductDetails,
+  stripConfirmedForPrepMarker,
+  validateMissingProductBatch,
   validateMissingProductPayload,
 } from '../src/utils/missingProduct';
 import {
@@ -830,6 +871,972 @@ async function main() {
     }
 
     console.log('[PASS] 13. Persistent customer profile auto-save/merge/clear & cart persistence verified.');
+  }
+
+  // 14. Confirmed 91-item staging integrity & bag/sack mandatory size selection helpers
+  {
+    assert.equal(STAGED_CATALOG_UPDATES.length, 91, 'Confirmed staging list must have exactly 91 items');
+    const seenIds = new Set<string>();
+    const seenNames = new Set<string>();
+
+    for (const item of STAGED_CATALOG_UPDATES) {
+      assert.ok(!seenIds.has(item.id), `Duplicate staged ID: ${item.id}`);
+      seenIds.add(item.id);
+
+      const normName = normalizeCatalogProductName(item.name);
+      assert.ok(!seenNames.has(normName), `Duplicate staged normalized name: ${item.name}`);
+      seenNames.add(normName);
+
+      assert.equal(item.isVisible, false, `${item.id} must remain hidden until admin review`);
+      assert.equal(item.catalogReviewStatus, 'needs_review', `${item.id} must stay in needs_review`);
+      assert.equal(item.imageUrl, undefined, `${item.id} must not use placeholder/fake imageUrl`);
+      assert.equal(item.internalPrice, 0, `${item.id} must not fabricate internalPrice`);
+      assert.equal(item.stockQty, 0, `${item.id} must not fabricate stockQty`);
+      assert.equal(item.availability, 'غير متوفر', `${item.id} must start unavailable until reviewed`);
+      assert.equal(isProductPublishedToStorefront(item), false, `${item.id} must not leak to storefront`);
+      assert.ok(item.seoTitle && item.seoDescription && item.imageAlt, `${item.id} must define SEO metadata`);
+    }
+
+    const flash = STAGED_CATALOG_UPDATES.find((p) => p.id === 'prod-stg-flash');
+    assert.ok(flash?.missingInfoNotes?.includes('مختلف'), 'Flash must preserve packaging mismatch warning');
+    const lifebuoy = STAGED_CATALOG_UPDATES.find((p) => p.id === 'prod-stg-lifebuoy');
+    assert.ok(lifebuoy?.missingInfoNotes?.includes('مختلف'), 'Lifebuoy must preserve packaging mismatch warning');
+
+    const garbageBags = STAGED_CATALOG_UPDATES.find((p) => p.id === 'prod-stg-garbage-bags');
+    assert.ok(garbageBags, 'Garbage bags entry must exist');
+    assert.equal(garbageBags.requireSizeSelection, true);
+    assert.deepEqual(garbageBags.sizeOptions, STANDARD_BAG_SIZE_OPTIONS);
+    assert.equal(requiresExplicitSizeSelection(garbageBags), true);
+    assert.equal(isBagOrSackCandidate(garbageBags), true);
+
+    assert.equal(
+      requiresExplicitSizeSelection({ requireSizeSelection: false, sizeOptions: [{ label: '1 لتر' }] }),
+      false
+    );
+    assert.equal(
+      requiresExplicitSizeSelection({ requireSizeSelection: true, sizeOptions: [{ label: 'صغير' }] }),
+      true
+    );
+    assert.equal(
+      requiresExplicitSizeSelection({ requireSizeSelection: true, sizeOptions: [] }),
+      false
+    );
+
+    const smallBag = { productId: 'prod-bag', productName: 'أكياس قمامة', selectedSize: 'صغير' };
+    const largeBag = { productId: 'prod-bag', productName: 'أكياس قمامة', selectedSize: 'كبير' };
+    assert.notEqual(getOrderItemKey(smallBag, 0), getOrderItemKey(largeBag, 1));
+    assert.equal(matchesOrderItemTarget(smallBag, getOrderItemKey(smallBag, 0)), true);
+    assert.equal(matchesOrderItemTarget(largeBag, getOrderItemKey(smallBag, 0)), false);
+    assert.equal(matchesOrderItemTarget(smallBag, 'prod-bag', 'صغير'), true);
+    assert.equal(matchesOrderItemTarget(largeBag, 'prod-bag', 'صغير'), false);
+
+    // Duplicate detection skips by ID or normalized Arabic name
+    const remaining = getMissingStagedProducts(STAGED_CATALOG_UPDATES, [
+      { id: 'prod-stg-flash', name: 'فلاش' },
+      { id: 'legacy-1', name: 'أكياس قمامة' },
+    ]);
+    assert.equal(remaining.length, 89);
+
+    console.log('[PASS] 14. 91-item catalog staging integrity & bag size variant helpers verified.');
+  }
+
+  // 15. Production live category resolution, deferred prod-stg-oxi-auto, & upgraded admin suggestions workflow
+  {
+    const prodCategories = [
+      { id: 'cat-1797597567063', name: 'منظفات' },
+      { id: 'cat-1797597575138', name: 'ورقيات' },
+      { id: 'cat-1797597602572', name: 'بلاستيكات' },
+      { id: 'cat-1797597611244', name: 'ادوات منزليه' },
+      { id: 'cat-care', name: 'العناية الشخصية' },
+    ];
+    assert.equal(resolveLiveCategoryId('cat-detergents', prodCategories), 'cat-1797597567063');
+    assert.equal(resolveLiveCategoryId('cat-paper', prodCategories), 'cat-1797597575138');
+    assert.equal(resolveLiveCategoryId('cat-plastic', prodCategories), 'cat-1797597602572');
+    assert.equal(resolveLiveCategoryId('cat-homeware', prodCategories), 'cat-1797597611244');
+    assert.equal(resolveLiveCategoryId('cat-care', prodCategories), 'cat-care');
+    assert.equal(resolveLiveCategoryId('cat-unknown-xyz', prodCategories), null);
+
+    // Test environment exact ID matching stays intact
+    const testCategories = [
+      { id: 'cat-detergents', name: 'المنظفات' },
+      { id: 'cat-care', name: 'العناية الشخصية' },
+    ];
+    assert.equal(resolveLiveCategoryId('cat-detergents', testCategories), 'cat-detergents');
+
+    // Deferred prod-stg-oxi-auto + 17 existing cat-care items => exactly 73 pending staged products
+    assert.equal(TEMPORARILY_SKIPPED_STAGED_IDS.has('prod-stg-oxi-auto'), true);
+    const existingCareOnProd = STAGED_CATALOG_UPDATES.filter((p) => p.categoryId === 'cat-care');
+    assert.equal(existingCareOnProd.length, 17);
+    const pendingForProd = getMissingStagedProducts(
+      STAGED_CATALOG_UPDATES,
+      [
+        { id: 'prod-1797597752591', name: 'اوكسي 9 كيلو اتوماتيك' },
+        ...existingCareOnProd.map((p) => ({ id: p.id, name: p.name })),
+      ],
+      TEMPORARILY_SKIPPED_STAGED_IDS
+    );
+    assert.equal(pendingForProd.length, 73);
+    assert.equal(
+      pendingForProd.some((p) => p.id === 'prod-stg-oxi-auto'),
+      false,
+      'prod-stg-oxi-auto must be temporarily skipped'
+    );
+    assert.equal(
+      pendingForProd.some((p) => p.id === 'prod-stg-bath-soap'),
+      false,
+      'Existing approved prod-stg-bath-soap must never be overwritten'
+    );
+    for (const item of pendingForProd) {
+      assert.ok(
+        resolveLiveCategoryId(item.categoryId, prodCategories),
+        `Pending item ${item.id} (${item.categoryId}) must resolve to a live production category`
+      );
+    }
+
+    // Confirmed-for-prep marker helpers (reuses existing Firestore status 'قيد المراجعة')
+    const reply1 = buildConfirmedForPrepReply('');
+    assert.equal(reply1, CONFIRMED_FOR_PREP_MARKER);
+    const reply2 = buildConfirmedForPrepReply('مراجعة السعر مع المخزن');
+    assert.equal(reply2, `${CONFIRMED_FOR_PREP_MARKER} مراجعة السعر مع المخزن`);
+    assert.equal(
+      buildConfirmedForPrepReply(reply2),
+      reply2,
+      'buildConfirmedForPrepReply must not duplicate marker'
+    );
+    assert.equal(stripConfirmedForPrepMarker(reply2), 'مراجعة السعر مع المخزن');
+    assert.equal(
+      buildConfirmedForPrepReply('س'.repeat(800)).length,
+      MISSING_PRODUCT_LIMITS.notesMax,
+      'Confirmed reply must respect notesMax limit'
+    );
+    assert.equal(isConfirmedForPrep({ status: 'قيد المراجعة', adminReply: reply2 }), true);
+    assert.equal(isConfirmedForPrep({ status: 'جديد', adminReply: reply2 }), false);
+    assert.equal(isConfirmedForPrep({ status: 'قيد المراجعة', adminReply: 'قيد الفحص فقط' }), false);
+
+    // Lossless missing-product detail parser
+    const parsedStructured = parseMissingProductDetails({
+      unitOrSize: '3 لتر',
+      notes: 'الوصف: سائل أطباق مركز ماركة: فيري، النوع: ليمون\nملاحظات: متوفر في المعرض بالعبوة الكبيرة',
+    });
+    assert.equal(parsedStructured.sizeOrWeight, '3 لتر');
+    assert.equal(parsedStructured.description, 'سائل أطباق مركز ماركة: فيري، النوع: ليمون');
+    assert.equal(parsedStructured.customerNotes, 'متوفر في المعرض بالعبوة الكبيرة');
+    assert.equal(parsedStructured.brandHint, 'فيري');
+    assert.equal(parsedStructured.specsHint, 'ليمون');
+    assert.equal(
+      parsedStructured.rawNotes,
+      'الوصف: سائل أطباق مركز ماركة: فيري، النوع: ليمون\nملاحظات: متوفر في المعرض بالعبوة الكبيرة'
+    );
+
+    const parsedSimple = parseMissingProductDetails({
+      unitOrSize: '500 منديل',
+      notes: 'نرجو توفير عبوة سحب مزدوجة',
+    });
+    assert.equal(parsedSimple.description, '500 منديل');
+    assert.equal(parsedSimple.customerNotes, 'نرجو توفير عبوة سحب مزدوجة');
+    assert.equal(parsedSimple.rawNotes, 'نرجو توفير عبوة سحب مزدوجة');
+
+    // Duplicate/similar catalog matcher
+    const sampleCatalog = [
+      { id: 'p1', name: 'اوكسي 9 كيلو اتوماتيك', brand: 'أوكسي', isVisible: true },
+      { id: 'p2', name: 'أريال جل أوتوماتيك', brand: 'أريال', isVisible: false },
+      { id: 'p3', name: 'مناديل زينة 500 منديل', brand: 'زينة', isVisible: true },
+    ];
+    const exactHamza = findPossibleCatalogMatches('أوكسي 9 كيلو اتوماتيك', sampleCatalog);
+    assert.ok(exactHamza.length >= 1);
+    assert.equal(exactHamza[0].id, 'p1');
+    assert.equal(exactHamza[0].matchType, 'exact');
+
+    const spellingVariant = findPossibleCatalogMatches('أوكسي 9 كيلو أوتوماتيك', sampleCatalog);
+    assert.ok(spellingVariant.length >= 1);
+    assert.equal(spellingVariant[0].id, 'p1');
+    assert.equal(spellingVariant[0].matchType, 'similar');
+
+    const similarOnly = findPossibleCatalogMatches('أوكسي بودر', sampleCatalog);
+    assert.equal(similarOnly.length, 1);
+    assert.equal(similarOnly[0].id, 'p1');
+    assert.equal(similarOnly[0].matchType, 'similar');
+
+    const unrelated = findPossibleCatalogMatches('طبق بلاستيك حراري', sampleCatalog);
+    assert.equal(unrelated.length, 0);
+
+    // Instant one-click publish payload helper («تأكيد»)
+    const prodCategoriesWithOrder = prodCategories.map((c, idx) => ({ ...c, sortOrder: idx }));
+    const fairyReq = {
+      id: 'req-fairy-1',
+      productName: 'فيري سائل أطباق',
+      normalizedName: 'فيري سائل اطباق',
+      mode: 'suggest_only' as const,
+      unitOrSize: '1 لتر',
+      notes: 'الوصف: سائل أطباق بالليمون ماركة: فيري\nملاحظات: متوفر في المعرض',
+      status: 'جديد' as const,
+      occurrenceCount: 1,
+      createdAt: '2026-12-21T00:00:00.000Z',
+    };
+    const builtFairy = buildInstantPublishProductPayload(fairyReq, prodCategoriesWithOrder);
+    assert.equal(builtFairy.ok, true);
+    if (builtFairy.ok) {
+      assert.equal(builtFairy.value.payload.categoryId, 'cat-1797597567063');
+      assert.equal(builtFairy.value.payload.visualKind, 'detergent');
+      assert.equal(builtFairy.value.payload.isVisible, true);
+      assert.equal(builtFairy.value.payload.catalogReviewStatus, 'approved');
+      assert.equal(builtFairy.value.payload.availability, 'متوفر');
+      assert.equal(builtFairy.value.payload.internalPrice, 0);
+      assert.equal(builtFairy.value.payload.stockQty, 0);
+      assert.equal(builtFairy.value.payload.brand, 'فيري');
+      assert.equal(builtFairy.value.payload.unitOrSize, '1 لتر');
+    }
+
+    const paperBuilt = buildInstantPublishProductPayload(
+      { ...fairyReq, id: 'req-paper-1', productName: 'مناديل بابيا 500 منديل', unitOrSize: '500 منديل', notes: '' },
+      prodCategoriesWithOrder
+    );
+    assert.equal(paperBuilt.ok, true);
+    if (paperBuilt.ok) assert.equal(paperBuilt.value.payload.categoryId, 'cat-1797597575138');
+
+    const careBuilt = buildInstantPublishProductPayload(
+      { ...fairyReq, id: 'req-care-1', productName: 'شامبو بانتين', unitOrSize: '', notes: '' },
+      prodCategoriesWithOrder
+    );
+    assert.equal(careBuilt.ok, true);
+    if (careBuilt.ok) assert.equal(careBuilt.value.payload.categoryId, 'cat-care');
+
+    const bagBuilt = buildInstantPublishProductPayload(
+      { ...fairyReq, id: 'req-bag-1', productName: 'أكياس قمامة كبيرة', unitOrSize: '', notes: '' },
+      prodCategoriesWithOrder
+    );
+    assert.equal(bagBuilt.ok, true);
+    if (bagBuilt.ok) assert.equal(bagBuilt.value.payload.categoryId, 'cat-1797597602572');
+
+    const unknownBuilt = buildInstantPublishProductPayload(
+      { ...fairyReq, id: 'req-unk-1', productName: 'منتج جديد تمامًا', unitOrSize: '', notes: '' },
+      prodCategoriesWithOrder
+    );
+    assert.equal(unknownBuilt.ok, true);
+    if (unknownBuilt.ok) {
+      assert.equal(unknownBuilt.value.payload.categoryId, prodCategoriesWithOrder[0].id);
+      assert.equal(unknownBuilt.value.payload.isVisible, true);
+    }
+
+    const emptyCatsRes = buildInstantPublishProductPayload(fairyReq, []);
+    assert.equal(emptyCatsRes.ok, false);
+
+    // Publishing an existing hidden draft via «تأكيد» preserves all edited fields
+    const draftPublish = buildInstantPublishProductPayload(fairyReq, prodCategoriesWithOrder, {
+      id: 'prod-draft-1',
+      name: 'فيري ليمون أصلي',
+      shortDescription: 'وصف معدل',
+      categoryId: 'cat-1797597567063',
+      brand: 'فيري برو',
+      availability: 'كمية محدودة',
+      stockQty: 12,
+      lowStockThreshold: 3,
+      internalPrice: 85,
+      isNew: true,
+      isOffer: false,
+      isFeaturedPick: false,
+      requestCount: 0,
+      isVisible: false,
+      catalogReviewStatus: 'needs_review',
+      visualKind: 'detergent',
+      createdAt: '2026-12-21T00:00:00.000Z',
+    });
+    assert.equal(draftPublish.ok, true);
+    if (draftPublish.ok) {
+      assert.equal(draftPublish.value.payload.id, 'prod-draft-1');
+      assert.equal(draftPublish.value.payload.internalPrice, 85);
+      assert.equal(draftPublish.value.payload.stockQty, 12);
+      assert.equal(draftPublish.value.payload.brand, 'فيري برو');
+      assert.equal(draftPublish.value.payload.availability, 'كمية محدودة');
+      assert.equal(draftPublish.value.payload.isVisible, true);
+      assert.equal(draftPublish.value.payload.catalogReviewStatus, 'approved');
+    }
+
+    // Static checks on AdminMissingAndFeedback.tsx & firestore.rules
+    const adminMissingSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/admin/AdminMissingAndFeedback.tsx'),
+      'utf8'
+    );
+    assert.ok(adminMissingSrc.includes('تأكيد'), 'Admin suggestions must include تأكيد button');
+    assert.ok(adminMissingSrc.includes('تعديل'), 'Admin suggestions must include تعديل button');
+    assert.ok(
+      adminMissingSrc.includes('handleInstantConfirmPublish(req)'),
+      'تأكيد button must directly trigger instant publish'
+    );
+    assert.ok(
+      !adminMissingSrc.includes('handleConfirmForPrep'),
+      'تأكيد button must NOT route to قيد المراجعة prep handler'
+    );
+    assert.ok(
+      adminMissingSrc.includes('حفظ كمسودة مخفية'),
+      'Admin suggestions edit modal must include حفظ كمسودة مخفية button'
+    );
+    assert.ok(adminMissingSrc.includes('نشر'), 'Admin suggestions edit modal must include explicit نشر button');
+    assert.ok(!adminMissingSrc.includes('window.open('), 'Must not use window.open');
+    assert.ok(!adminMissingSrc.includes('window.alert('), 'Must not use window.alert');
+
+    const rulesSrc = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+    assert.ok(rulesSrc.includes("'قيد المراجعة'"), 'firestore.rules must keep existing قيد المراجعة status');
+    assert.ok(
+      !rulesSrc.includes("'مؤكد — جاهز للتجهيز'"),
+      'firestore.rules must not be modified with a new status enum'
+    );
+
+    console.log('[PASS] 15. Production category resolution, deferred prod-stg-oxi-auto, & instant-publish suggestions workflow verified.');
+  }
+
+  // 16. Multi-product order fingerprinting, size/weight visibility, admin filtering/sorting & multi-product suggestions batch
+  {
+    // Variant-aware, order-independent order fingerprint
+    const fpA = computeOrderFingerprint('01012345678', 'z1', [
+      { productId: 'p-bag', productName: 'أكياس قمامة', selectedSize: 'صغير', quantity: 2 },
+      { productId: 'p-oxy', productName: 'أوكسي 4 كيلو', quantity: 1 },
+    ]);
+    const fpAReordered = computeOrderFingerprint('01012345678', 'z1', [
+      { productId: 'p-oxy', productName: 'أوكسي 4 كيلو', quantity: 1 },
+      { productId: 'p-bag', productName: 'أكياس قمامة', selectedSize: 'صغير', quantity: 2 },
+    ]);
+    const fpDifferentSize = computeOrderFingerprint('01012345678', 'z1', [
+      { productId: 'p-bag', productName: 'أكياس قمامة', selectedSize: 'كبير', quantity: 2 },
+      { productId: 'p-oxy', productName: 'أوكسي 4 كيلو', quantity: 1 },
+    ]);
+    const fpDifferentName = computeOrderFingerprint('01012345678', 'z1', [
+      { productId: 'p-bag', productName: 'شنط قمامة', selectedSize: 'صغير', quantity: 2 },
+      { productId: 'p-oxy', productName: 'أوكسي 4 كيلو', quantity: 1 },
+    ]);
+    assert.equal(fpA, fpAReordered, 'Fingerprint must be order-independent');
+    assert.notEqual(fpA, fpDifferentSize, 'Different selectedSize must produce a distinct fingerprint');
+    assert.notEqual(fpA, fpDifferentName, 'Different productName must produce a distinct fingerprint');
+
+    // Confirmed size/weight summary (never invents missing sizes) & unit-aware selector labels
+    const noSizeSummary = formatProductSizeSummary({ unitOrSize: undefined, sizeOptions: [] });
+    assert.equal(noSizeSummary.primaryUnit, '');
+    assert.deepEqual(noSizeSummary.optionLabels, []);
+    assert.equal(noSizeSummary.hasMultipleOptions, false);
+
+    const multiSummary = formatProductSizeSummary({
+      unitOrSize: '4 كيلو',
+      sizeOptions: [{ label: '2 كيلو' }, { label: '4 كيلو' }, { label: ' ' }],
+    });
+    assert.equal(multiSummary.primaryUnit, '4 كيلو');
+    assert.deepEqual(multiSummary.optionLabels, ['2 كيلو', '4 كيلو']);
+    assert.equal(multiSummary.hasMultipleOptions, true);
+
+    assert.equal(
+      getSizeSelectorLabel({ name: 'أوكسي أوتوماتيك', unitOrSize: '9 كيلو' }),
+      'الوزن / الحجم'
+    );
+    assert.equal(
+      getSizeSelectorLabel({ name: 'برسيل جل', unitOrSize: '3 لتر' }),
+      'الحجم / السعة'
+    );
+    assert.equal(
+      getSizeSelectorLabel({ name: 'مناديل زينة', unitOrSize: '500 منديل' }),
+      'العدد / المقاس'
+    );
+    assert.equal(
+      getSizeSelectorLabel({ name: 'أكياس قمامة', sizeOptions: STANDARD_BAG_SIZE_OPTIONS }),
+      'المقاس / الحجم'
+    );
+
+    // Non-mutating admin product search/filter/sort composition
+    const baseProd = INITIAL_PRODUCTS[0];
+    const adminSampleCats = [
+      { id: 'c-det', name: 'المنظفات' },
+      { id: 'c-paper', name: 'الورقيات' },
+    ];
+    const adminSampleProducts = [
+      { ...baseProd, id: 'a1', name: 'بريل ليمون', categoryId: 'c-det', isVisible: true, catalogReviewStatus: 'approved' as const, createdAt: '2026-01-01T00:00:00.000Z' },
+      { ...baseProd, id: 'a2', name: 'أوكسي 4 كيلو', categoryId: 'c-det', isVisible: true, catalogReviewStatus: 'approved' as const, createdAt: '2026-03-01T00:00:00.000Z' },
+      { ...baseProd, id: 'a3', name: 'أريال جل', categoryId: 'c-det', isVisible: false, catalogReviewStatus: 'needs_review' as const, createdAt: '2026-02-01T00:00:00.000Z' },
+      { ...baseProd, id: 'a4', name: 'مناديل فاين', categoryId: 'c-paper', isVisible: true, catalogReviewStatus: 'approved' as const, createdAt: '2026-04-01T00:00:00.000Z' },
+      { ...baseProd, id: 'a5', name: 'صنف غير مرتبط', categoryId: 'c-missing', isVisible: false, catalogReviewStatus: 'needs_review' as const, createdAt: '2026-01-15T00:00:00.000Z' },
+    ];
+    const originalOrderIds = adminSampleProducts.map((p) => p.id);
+
+    const byNameAsc = filterAndSortAdminProducts(adminSampleProducts, adminSampleCats, {
+      query: '',
+      reviewFilter: 'published',
+      categoryFilter: 'c-det',
+      sortOption: 'name_asc',
+    });
+    assert.deepEqual(byNameAsc.map((p) => p.id), ['a2', 'a1']);
+
+    const byNameDesc = filterAndSortAdminProducts(adminSampleProducts, adminSampleCats, {
+      query: '',
+      reviewFilter: 'all',
+      categoryFilter: 'c-det',
+      sortOption: 'name_desc',
+    });
+    assert.deepEqual(byNameDesc.map((p) => p.id), ['a1', 'a2', 'a3']);
+
+    const byNewest = filterAndSortAdminProducts(adminSampleProducts, adminSampleCats, {
+      query: '',
+      reviewFilter: 'all',
+      categoryFilter: 'all',
+      sortOption: 'newest',
+    });
+    assert.deepEqual(byNewest.map((p) => p.id), ['a4', 'a2', 'a3', 'a5', 'a1']);
+
+    const byOldest = filterAndSortAdminProducts(adminSampleProducts, adminSampleCats, {
+      query: '',
+      reviewFilter: 'all',
+      categoryFilter: 'all',
+      sortOption: 'oldest',
+    });
+    assert.deepEqual(byOldest.map((p) => p.id), ['a1', 'a5', 'a3', 'a2', 'a4']);
+
+    const unlinkedOnly = filterAndSortAdminProducts(adminSampleProducts, adminSampleCats, {
+      query: 'مرتبط',
+      reviewFilter: 'needs_review',
+      categoryFilter: '__unlinked__',
+      sortOption: 'newest',
+    });
+    assert.deepEqual(unlinkedOnly.map((p) => p.id), ['a5']);
+    assert.deepEqual(
+      adminSampleProducts.map((p) => p.id),
+      originalOrderIds,
+      'filterAndSortAdminProducts must never mutate the input array'
+    );
+
+    // Multi-product suggestion batch validation & marker round-trip
+    assert.equal(validateMissingProductBatch([], { mode: 'suggest_only' }).ok, false);
+    const elevenItems = Array.from({ length: MISSING_PRODUCT_LIMITS.maxBatchItems + 1 }, (_, i) => ({
+      productName: `منتج ${i + 1}`,
+    }));
+    assert.equal(
+      validateMissingProductBatch(elevenItems, { mode: 'suggest_only' }).ok,
+      false,
+      'Batch exceeding 10 items must be rejected'
+    );
+    assert.equal(
+      validateMissingProductBatch([{ productName: 'فيري ليمون' }], { mode: 'order_only', customerPhone: '' }).ok,
+      false,
+      'order_only batch must require valid phone'
+    );
+    assert.equal(
+      validateMissingProductBatch([{ productName: 'فيري ليمون' }], { mode: 'both', customerPhone: '0123' }).ok,
+      false,
+      'both batch must require valid phone'
+    );
+    const validBatch = validateMissingProductBatch(
+      [
+        { productName: 'فيري ليمون', description: '1 لتر' },
+        { productName: 'مناديل زينة', description: '500 منديل', notes: 'عبوة عائلية' },
+      ],
+      { mode: 'suggest_only', customerName: 'منى', customerPhone: '' }
+    );
+    assert.equal(validBatch.ok, true);
+    if (validBatch.ok) {
+      assert.equal(validBatch.validatedItems.length, 2);
+      assert.equal(validBatch.phoneClean, '');
+    }
+
+    const marked = appendSuggestionBatchMarker('الوصف: 1 لتر\nملاحظات: عبوة كبيرة', {
+      batchId: 'batch_abc123',
+      index: 2,
+      total: 3,
+    });
+    const extracted = extractSuggestionBatchInfo(marked);
+    assert.deepEqual(extracted.info, { batchId: 'batch_abc123', index: 2, total: 3 });
+    assert.equal(extracted.cleanNotes, 'الوصف: 1 لتر\nملاحظات: عبوة كبيرة');
+
+    const parsedWithoutMarker = parseMissingProductDetails({ unitOrSize: '1 لتر', notes: marked });
+    assert.equal(parsedWithoutMarker.rawNotes.includes('[دفعة اقتراح:'), false);
+    assert.equal(parsedWithoutMarker.description, '1 لتر');
+    assert.equal(parsedWithoutMarker.customerNotes, 'عبوة كبيرة');
+
+    const hugeMarked = appendSuggestionBatchMarker('ح'.repeat(900), {
+      batchId: 'batch_cap',
+      index: 1,
+      total: 2,
+    });
+    assert.ok(hugeMarked.length <= MISSING_PRODUCT_LIMITS.notesMax);
+    assert.equal(extractSuggestionBatchInfo(hugeMarked).info?.total, 2);
+
+    // Static invariants for multi-product suggestions & firestore.rules order cap
+    const missingModalSrc = fs.readFileSync(
+      path.join(ROOT, 'src/components/storefront/MissingProductModal.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      missingModalSrc.includes('submitMissingProductRequestsBatch'),
+      'MissingProductModal must submit via submitMissingProductRequestsBatch'
+    );
+    assert.equal(
+      missingModalSrc.includes('isVisible: true'),
+      false,
+      'MissingProductModal must never auto-publish suggestions'
+    );
+
+    const rulesCheckSrc = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+    assert.ok(
+      rulesCheckSrc.includes('items.size() <= 100'),
+      'firestore.rules must allow orders up to 100 items'
+    );
+
+    console.log('[PASS] 16. Multi-product order fingerprinting, size labels, admin sort/filter & multi-product suggestions batch verified.');
+  }
+
+  // 17. Firestore usage optimization invariants (listener scoping, lazy tabs, cache TTL, persistent migration, pagination)
+  {
+    const ctxSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+    const dashSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminDashboard.tsx'), 'utf8');
+
+    assert.ok(ctxSrc.includes('CATALOG_TTL_MS = 20 * 60 * 1000'), 'Catalog cache TTL must be >= 20 min');
+    assert.ok(ctxSrc.includes('STOREFRONT_VISIBILITY_THROTTLE_MS = 5 * 60 * 1000'), 'Visibility checks must be throttled');
+    assert.ok(ctxSrc.includes('CATALOG_MIGRATION_DONE_KEY'), 'Catalog migration must persist completion flag');
+    assert.ok(ctxSrc.includes('hasTestedConnectionRef'), 'testConnection must run at most once per session');
+    assert.ok(ctxSrc.includes('if (!useLiveCatalogListeners)'), 'Staff listeners must never attach while browsing storefront');
+    assert.ok(ctxSrc.includes('activeAdminSection'), 'Admin listeners must be lazy-gated by activeAdminSection');
+    assert.ok(ctxSrc.includes('DEFAULT_ADMIN_PAGE_SIZE = 50'), 'Admin list queries must start with bounded 50-item page size');
+    assert.ok(ctxSrc.includes('loadMoreOrders') && ctxSrc.includes('loadMoreAuditLog'), 'Load-more pagination handlers must exist');
+    assert.ok(dashSrc.includes('setActiveAdminSection(resolvedSection)'), 'AdminDashboard must sync active section into TabaContext');
+
+    console.log('[PASS] 17. Firestore read-optimization invariants verified.');
+  }
+
+  // 18. Chunked 100%-item order validation (1, 2, 5, 10, 11, 50, 51, 100 items), security rejections & rules budget
+  {
+    const rulesSrc = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+    const ctxSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+
+    // Mirror of firestore.rules guest item validation (100% parity with isValidGuestItem / isValidGuestItemProps)
+    const isValidGuestItemMirror = (it: unknown): boolean => {
+      if (!it || typeof it !== 'object' || Array.isArray(it)) return false;
+      const obj = it as Record<string, unknown>;
+      const keys = Object.keys(obj);
+      const ks = keys.length;
+      if (ks < 4 || ks > 5) return false;
+      if (!('productId' in obj && 'productName' in obj && 'quantity' in obj && 'internalUnitPrice' in obj)) {
+        return false;
+      }
+      if (typeof obj.productId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(obj.productId)) {
+        return false;
+      }
+      if (typeof obj.productName !== 'string' || obj.productName.length <= 0 || obj.productName.length > 160) {
+        return false;
+      }
+      if (typeof obj.quantity !== 'number' || !Number.isInteger(obj.quantity) || obj.quantity < 1 || obj.quantity > 500) {
+        return false;
+      }
+      if (typeof obj.internalUnitPrice !== 'number' || obj.internalUnitPrice !== 0) {
+        return false;
+      }
+      if (ks !== 4) {
+        if (!('selectedSize' in obj)) return false;
+        if (typeof obj.selectedSize !== 'string' || obj.selectedSize.length <= 0 || obj.selectedSize.length > 40) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const simulateRulesBatch = (
+      orderItems: Array<unknown>,
+      trackingItems: Array<unknown>,
+      chunks: Array<{ id: string; items: Array<unknown> }>,
+      groups: Array<{ id: string; items: Array<unknown> }>
+    ): { ok: boolean; reason?: string; checkedItemsCount: number; batchUniqueDocs: number; maxPerOpDocs: number } => {
+      // 1. Validate every chunk (item_chunks/{0..9})
+      const chunkMap = new Map<string, Array<unknown>>();
+      let checkedItemsCount = 0;
+      for (const ch of chunks) {
+        if (!['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'].includes(ch.id)) {
+          return { ok: false, reason: `invalid chunkIdx ${ch.id}`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+        }
+        if (ch.items.length < 1 || ch.items.length > ORDER_ITEM_CHUNK_SIZE) {
+          return { ok: false, reason: `chunk ${ch.id} size ${ch.items.length} out of bounds`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+        }
+        for (let i = 0; i < ch.items.length; i++) {
+          checkedItemsCount += 1;
+          if (!isValidGuestItemMirror(ch.items[i])) {
+            return { ok: false, reason: `invalid item in chunk ${ch.id}[${i}]`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+          }
+        }
+        chunkMap.set(ch.id, ch.items);
+      }
+
+      // 2. Validate groups (item_groups/{0..1})
+      const groupMap = new Map<string, Array<unknown>>();
+      for (const g of groups) {
+        if (!['0', '1'].includes(g.id)) {
+          return { ok: false, reason: `invalid groupIdx ${g.id}`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+        }
+        const n = g.items.length;
+        let expected: Array<unknown> | null = null;
+        if (g.id === '0') {
+          if (n < 11 || n > 50) return { ok: false, reason: 'group 0 size out of bounds', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+          const cIds = n <= 20 ? ['0', '1'] : n <= 30 ? ['0', '1', '2'] : n <= 40 ? ['0', '1', '2', '3'] : ['0', '1', '2', '3', '4'];
+          if (cIds.some((id) => !chunkMap.has(id))) return { ok: false, reason: 'group 0 missing chunk', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+          expected = cIds.flatMap((id) => chunkMap.get(id)!);
+        } else {
+          if (n < 1 || n > 50) return { ok: false, reason: 'group 1 size out of bounds', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+          const cIds = n <= 10 ? ['5'] : n <= 20 ? ['5', '6'] : n <= 30 ? ['5', '6', '7'] : n <= 40 ? ['5', '6', '7', '8'] : ['5', '6', '7', '8', '9'];
+          if (cIds.some((id) => !chunkMap.has(id))) return { ok: false, reason: 'group 1 missing chunk', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+          expected = cIds.flatMap((id) => chunkMap.get(id)!);
+        }
+        if (JSON.stringify(g.items) !== JSON.stringify(expected)) {
+          return { ok: false, reason: `group ${g.id} concat mismatch`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+        }
+        groupMap.set(g.id, g.items);
+      }
+
+      // 3. Validate orders.items matches chunks/groups
+      const ordN = orderItems.length;
+      if (ordN < 1 || ordN > ORDER_ITEM_MAX_COUNT) {
+        return { ok: false, reason: `order items length ${ordN} out of bounds`, checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+      }
+      const expectedOrderItems =
+        ordN <= 10
+          ? chunkMap.get('0')
+          : ordN <= 50
+            ? groupMap.get('0')
+            : groupMap.has('0') && groupMap.has('1')
+              ? [...groupMap.get('0')!, ...groupMap.get('1')!]
+              : undefined;
+      if (!expectedOrderItems || JSON.stringify(orderItems) !== JSON.stringify(expectedOrderItems)) {
+        return { ok: false, reason: 'orders.items does not match validated chunks/groups', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+      }
+
+      // 4. Validate order_tracking.items == orders.items
+      if (JSON.stringify(trackingItems) !== JSON.stringify(orderItems)) {
+        return { ok: false, reason: 'order_tracking.items mismatch', checkedItemsCount, batchUniqueDocs: 0, maxPerOpDocs: 0 };
+      }
+
+      // Doc access budgets (with coupon worst case)
+      const ordersOpDocs = 4 + (ordN <= 10 ? 1 : ordN <= 50 ? 1 : 2); // zone + prod[0] + coupon + tracking + chunks/groups
+      const groupOpDocs = groups.length > 0 ? 1 + 5 : 0; // parent + max 5 chunks
+      const maxPerOpDocs = Math.max(ordersOpDocs, groupOpDocs, 1);
+      const batchUniqueDocs = 4 + 1 + chunks.length + groups.length; // zone + prod[0] + coupon + tracking + order + chunks + groups
+
+      return { ok: true, checkedItemsCount, batchUniqueDocs, maxPerOpDocs };
+    };
+
+    const makeValidItems = (count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        productId: `prod-item-${idx + 1}`,
+        productName: idx % 3 === 0 ? `أكياس قمامة (كبير) #${idx + 1}` : `منتج طابا #${idx + 1}`,
+        quantity: (idx % 5) + 1,
+        ...(idx % 3 === 0 ? { selectedSize: 'كبير' } : {}),
+        internalUnitPrice: 0,
+      }));
+
+    // Valid counts: 1, 2, 5, 10, 11, 50, 51, 100
+    for (const count of [1, 2, 5, 10, 11, 50, 51, 100]) {
+      const sampleItems = makeValidItems(count);
+      const plan = buildOrderValidationPlan(sampleItems);
+      const res = simulateRulesBatch(sampleItems, sampleItems, plan.chunks, plan.groups);
+      assert.equal(res.ok, true, `Expected ${count} items to pass rules validation: ${res.reason}`);
+      assert.equal(res.checkedItemsCount, count, `ALL ${count} items must be individually checked (no skipped middle items)`);
+      assert.ok(res.maxPerOpDocs <= 10, `Per-op doc access (${res.maxPerOpDocs}) must be <= 10 for ${count} items`);
+      assert.ok(res.batchUniqueDocs <= 20, `Batch doc access (${res.batchUniqueDocs}) must be <= 20 for ${count} items`);
+      if (count <= 10) {
+        assert.equal(plan.chunks.length, 1);
+        assert.equal(plan.groups.length, 0);
+      } else if (count <= 50) {
+        assert.equal(plan.groups.length, 1);
+      } else {
+        assert.equal(plan.groups.length, 2);
+      }
+    }
+
+    // 101 items must throw / be rejected
+    assert.throws(() => buildOrderValidationPlan(makeValidItems(101)));
+
+    // Adversarial tampering at EVERY critical boundary index inside a 100-item order (including middle items!)
+    const badMutations: Array<{ label: string; mutate: (it: Record<string, unknown>) => Record<string, unknown> }> = [
+      { label: 'non-zero internalUnitPrice', mutate: (it) => ({ ...it, internalUnitPrice: 1 }) },
+      { label: 'negative quantity', mutate: (it) => ({ ...it, quantity: 0 }) },
+      { label: 'over-max quantity', mutate: (it) => ({ ...it, quantity: 501 }) },
+      { label: 'float quantity', mutate: (it) => ({ ...it, quantity: 1.5 }) },
+      { label: 'string quantity', mutate: (it) => ({ ...it, quantity: '2' }) },
+      { label: 'invalid productId chars', mutate: (it) => ({ ...it, productId: 'bad/id!' }) },
+      { label: 'empty selectedSize', mutate: (it) => ({ ...it, selectedSize: '' }) },
+      { label: 'oversized selectedSize', mutate: (it) => ({ ...it, selectedSize: 'ح'.repeat(41) }) },
+      { label: 'extra disallowed key', mutate: (it) => ({ ...it, extraHack: true }) },
+      { label: 'substitute injected by guest', mutate: (it) => ({ ...it, substitute: { productId: 'p2', productName: 'بديل', note: '', status: 'pending' } }) },
+      { label: 'missing productName', mutate: (it) => { const c = { ...it }; delete c.productName; return c; } },
+    ];
+    for (const targetIdx of [0, 1, 9, 10, 42, 50, 77, 99]) {
+      for (const mut of badMutations) {
+        const items100 = makeValidItems(100) as Array<Record<string, unknown>>;
+        items100[targetIdx] = mut.mutate(items100[targetIdx]);
+        const plan = buildOrderValidationPlan(items100 as unknown as typeof makeValidItems extends (...a: never[]) => infer R ? R : never);
+        const res = simulateRulesBatch(items100, items100, plan.chunks, plan.groups);
+        assert.equal(
+          res.ok,
+          false,
+          `Tampered item[${targetIdx}] (${mut.label}) MUST be rejected by chunk validation!`
+        );
+      }
+    }
+
+    // Mismatch between orders.items and order_tracking.items must fail
+    {
+      const base2 = makeValidItems(2) as Array<Record<string, unknown>>;
+      const tamperedTracking = [base2[0], { ...base2[1], quantity: 99 }];
+      const plan = buildOrderValidationPlan(base2 as never);
+      const res = simulateRulesBatch(base2, tamperedTracking, plan.chunks, plan.groups);
+      assert.equal(res.ok, false, 'Mismatch between orders.items and order_tracking.items must be rejected');
+    }
+
+    // Mismatch between orders.items and chunk proof must fail (sneak bad item into orders.items)
+    {
+      const clean10 = makeValidItems(10) as Array<Record<string, unknown>>;
+      const plan = buildOrderValidationPlan(clean10 as never);
+      const tamperedOrder = [...clean10];
+      tamperedOrder[7] = { ...tamperedOrder[7], internalUnitPrice: 25 };
+      const res = simulateRulesBatch(tamperedOrder, tamperedOrder, plan.chunks, plan.groups);
+      assert.equal(res.ok, false, 'Sneaking an unvalidated item into orders.items must fail equality against chunk/0');
+    }
+
+    // Missing group doc for 11-item order must fail
+    {
+      const items11 = makeValidItems(11) as Array<Record<string, unknown>>;
+      const plan = buildOrderValidationPlan(items11 as never);
+      const res = simulateRulesBatch(items11, items11, plan.chunks, []);
+      assert.equal(res.ok, false, '11-item order missing item_groups/0 must be rejected');
+    }
+
+    // Rules source invariants: chunking rules, Master Gate, isValidReturnedItems fix, and no silent catch
+    assert.ok(rulesSrc.includes('match /item_chunks/{chunkIdx}'), 'firestore.rules must define item_chunks subcollection rule');
+    assert.ok(rulesSrc.includes('match /item_groups/{groupIdx}'), 'firestore.rules must define item_groups subcollection rule');
+    assert.ok(rulesSrc.includes('guestOrderItemsMatchChunks'), 'orders.create must verify items against chunk/group proofs');
+    assert.ok(rulesSrc.includes('&& ord.serverCreatedAt == request.time'), 'trackingMatchesOrderOnCreate must bind to newly created parent order');
+    assert.ok(
+      rulesSrc.includes('(items.size() <= 5 || isValidReturnedItem(items[items.size() - 1], forbidRestocked))'),
+      'isValidReturnedItems must not re-check items[items.size() - 1] for size <= 5'
+    );
+    assert.ok(
+      !rulesSrc.includes('(items.size() <= 1 || isValidReturnedItem(items[items.size() - 1], forbidRestocked))'),
+      'Old redundant isValidReturnedItems tail check must be removed'
+    );
+
+    // Non-swallowing submitOrder diagnostics & double-submit locks
+    assert.ok(ctxSrc.includes('buildOrderValidationPlan(items)'), 'submitOrder must commit chunked validation plan atomically');
+    assert.ok(ctxSrc.includes('inFlightOrderFingerprintsRef'), 'submitOrder must keep in-flight fingerprint lock');
+    assert.ok(ctxSrc.includes('inFlightOrderKeysRef'), 'submitOrder must keep in-flight idempotency key lock');
+    assert.ok(ctxSrc.includes('ORDER_SUBMIT_LOCK_KEY'), 'submitOrder must keep cross-tab double-submit lock');
+    assert.ok(ctxSrc.includes('catch (diagErr)'), 'submitOrder must not silently swallow diagnostic errors');
+    assert.ok(!ctxSrc.includes('if (items.length > 30)'), 'Obsolete 30-item error message must be removed');
+
+    console.log('[PASS] 18. Chunked 100%-item validation (1..100 items), security rejections, return fix & double-submit locks verified.');
+  }
+
+  // 19. Stale cache elimination: fresh device, returning device (stale phone/deleted banners), offline -> online recovery & user data preservation
+  {
+    const nowMs = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const twentyMin = 20 * 60 * 1000;
+
+    // Scenario A: Fresh device (empty cache)
+    assert.equal(
+      shouldRevalidateLiveMeta({
+        force: false,
+        reason: 'init',
+        hasCheckedOnce: false,
+        lastMetaCheckAt: 0,
+        nowMs,
+      }),
+      true,
+      'Fresh device must fetch live settings/banners immediately'
+    );
+    assert.equal(
+      shouldRefreshFullCatalog({
+        force: false,
+        hasWarmCatalog: false,
+        cachedSyncedAt: 0,
+        catalogTtlMs: twentyMin,
+        nowMs,
+      }),
+      true,
+      'Fresh device must fetch full catalog'
+    );
+
+    // Scenario B: Returning device with stale cache inside 20-min TTL (old phone + deleted banner + legacy cache version)
+    assert.equal(
+      shouldRevalidateLiveMeta({
+        force: false,
+        reason: 'init',
+        hasCheckedOnce: false,
+        cachedSchemaVersion: undefined, // legacy pre-v3 cache
+        lastMetaCheckAt: 0,
+        nowMs,
+      }),
+      true,
+      'Returning device must revalidate settings/banners even when catalog cache is inside 20-min TTL'
+    );
+    assert.equal(
+      shouldRefreshFullCatalog({
+        force: false,
+        hasWarmCatalog: true,
+        cachedSchemaVersion: 2, // legacy cache version
+        cachedSyncedAt: nowMs - 2 * 60 * 1000,
+        catalogTtlMs: twentyMin,
+        remoteCatalogUpdatedAt: '2026-12-22T09:58:00Z',
+        cachedCatalogUpdatedAt: '2026-12-22T09:58:00Z',
+        nowMs,
+      }),
+      true,
+      'Legacy cache schema version must trigger full catalog refresh once'
+    );
+    // Once upgraded to current schema version & catalogUpdatedAt matches inside 20-min TTL, skip redundant 94-product read!
+    assert.equal(
+      shouldRefreshFullCatalog({
+        force: false,
+        hasWarmCatalog: true,
+        cachedSchemaVersion: CACHE_SCHEMA_VERSION,
+        cachedSyncedAt: nowMs - 2 * 60 * 1000,
+        catalogTtlMs: twentyMin,
+        remoteCatalogUpdatedAt: '2026-12-22T09:58:00Z',
+        cachedCatalogUpdatedAt: '2026-12-22T09:58:00Z',
+        nowMs,
+      }),
+      false,
+      'Up-to-date catalog inside TTL must avoid unnecessary full-product re-fetch'
+    );
+    // When admin changes catalogUpdatedAt inside 20-min TTL, full catalog MUST refresh!
+    assert.equal(
+      shouldRefreshFullCatalog({
+        force: false,
+        hasWarmCatalog: true,
+        cachedSchemaVersion: CACHE_SCHEMA_VERSION,
+        cachedSyncedAt: nowMs - 2 * 60 * 1000,
+        catalogTtlMs: twentyMin,
+        remoteCatalogUpdatedAt: '2026-12-22T09:59:30Z',
+        cachedCatalogUpdatedAt: '2026-12-22T09:58:00Z',
+        nowMs,
+      }),
+      true,
+      'Changed remote catalogUpdatedAt must invalidate product cache even inside TTL'
+    );
+
+    // Atomic replacement: deleted banner never resurrected & empty server banners [] stays []
+    const fallbackSeedBanners = [{ id: 'seed-1', title: 'seed', subtitle: '', ctaText: 'تسوق', themeTone: 'blue' as const, isActive: true, sortOrder: 1, slideDurationSec: 5, isOfferBanner: false }];
+    const staleBanners = [{ id: 'ban-deleted', title: 'قديم محذوف', subtitle: '', ctaText: 'تسوق', themeTone: 'blue' as const, isActive: true, sortOrder: 1, slideDurationSec: 5, isOfferBanner: false }];
+    const freshAfterDelete = buildFreshMetaUpdate({
+      remoteSettings: { ...INITIAL_SETTINGS, whatsappNumber: '01092094458', catalogUpdatedAt: '2026-12-22T10:00:00Z' },
+      remoteBanners: [], // Admin deleted all banners
+      remoteCatalogUpdatedAt: '2026-12-22T10:00:00Z',
+      nowMs,
+    });
+    assert.equal(freshAfterDelete.settings.whatsappNumber, '01092094458');
+    assert.equal(freshAfterDelete.banners.length, 0, 'Deleted banners must stay deleted');
+    assert.equal(
+      resolveInitialBanners(
+        { banners: [], hasExplicitBanners: true, cacheVersion: CACHE_SCHEMA_VERSION },
+        staleBanners,
+        fallbackSeedBanners
+      ).length,
+      0,
+      'Explicitly cached empty banners [] must NOT resurrect stale or seed banners'
+    );
+    assert.equal(
+      resolveInitialBanners(null, [], fallbackSeedBanners).length,
+      0,
+      'Empty BANNERS_CACHE_KEY [] must NOT resurrect seed banners'
+    );
+    assert.equal(
+      resolveInitialBanners(null, null, fallbackSeedBanners).length,
+      1,
+      'When no cache exists at all, initial fallback banners may render until server responds'
+    );
+
+    // Scenario C: Offline -> back online recovery (zero throttle on reconnect / pageshow!)
+    assert.equal(
+      shouldRevalidateLiveMeta({
+        force: false,
+        reason: 'online',
+        hasCheckedOnce: true,
+        cachedSchemaVersion: CACHE_SCHEMA_VERSION,
+        lastMetaCheckAt: nowMs - 1000, // just 1 second ago!
+        nowMs,
+      }),
+      true,
+      'Reconnecting online must immediately revalidate settings/banners with zero throttle'
+    );
+    assert.equal(
+      shouldRevalidateLiveMeta({
+        force: false,
+        reason: 'pageshow',
+        hasCheckedOnce: true,
+        cachedSchemaVersion: CACHE_SCHEMA_VERSION,
+        lastMetaCheckAt: nowMs - 1000,
+        nowMs,
+      }),
+      true,
+      'Mobile bfcache pageshow restore must immediately revalidate settings/banners'
+    );
+    assert.equal(
+      shouldRevalidateLiveMeta({
+        force: false,
+        reason: 'visibility',
+        hasCheckedOnce: true,
+        cachedSchemaVersion: CACHE_SCHEMA_VERSION,
+        lastMetaCheckAt: nowMs - 2000, // inside 15s burst throttle
+        nowMs,
+      }),
+      false,
+      'Rapid visibility flapping inside 15s should stay throttled'
+    );
+
+    // User data protection: cart, favorites, profile, and saved orders are strictly protected & never cleared in TabaContext
+    const ctxSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+    const storeSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/StorefrontPage.tsx'), 'utf8');
+    for (const key of ['taba_cart_v1', 'taba_favorites_v1', 'taba_saved_customer_address_v1', 'taba_my_orders_v1']) {
+      assert.ok((PROTECTED_USER_STORAGE_KEYS as readonly string[]).includes(key), `${key} must be listed in PROTECTED_USER_STORAGE_KEYS`);
+    }
+    assert.equal(ctxSrc.includes('localStorage.clear('), false, 'TabaContext must NEVER call localStorage.clear()');
+    assert.equal(ctxSrc.includes('localStorage.removeItem(CART_STORAGE_KEY)'), false, 'Cart must never be wiped by cache fixes');
+    assert.equal(ctxSrc.includes('localStorage.removeItem(FAV_STORAGE_KEY)'), false, 'Favorites must never be wiped by cache fixes');
+    assert.equal(ctxSrc.includes('localStorage.removeItem(MY_ORDERS_STORAGE_KEY)'), false, 'Saved orders must never be wiped by cache fixes');
+
+    // UI offline/stale notice & SW cleanup wiring
+    assert.ok(ctxSrc.includes('unregisterLegacyServiceWorkers()'), 'Legacy SW cleanup must run on boot');
+    assert.ok(ctxSrc.includes('getDocsFromServer(collection(db, \'banners\'))'), 'Banners must always fetch fresh from server');
+    assert.ok(ctxSrc.includes('getDocWithRetry(doc(db, \'settings\', \'store\'), 2, true)'), 'Settings must always fetch fresh from server');
+    assert.ok(ctxSrc.includes("window.addEventListener('offline', onOffline)"), 'Offline event listener must be wired');
+    assert.ok(ctxSrc.includes("window.addEventListener('pageshow', onPageShow)"), 'bfcache pageshow listener must be wired');
+    assert.ok(storeSrc.includes('isOffline || isUsingCachedData'), 'StorefrontPage must show stale/offline banner when offline or using cached data');
+    assert.ok(storeSrc.includes('قد تكون نسخة محفوظة'), 'Offline banner must clearly warn that displayed data may be cached/old');
+
+    // Firebase Hosting HTTP cache headers
+    const firebaseJson = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
+    const headers: Array<{ source: string; headers: Array<{ key: string; value: string }> }> = firebaseJson.hosting.headers;
+    const rootHeader = headers.find((h) => h.source === '/');
+    const htmlHeader = headers.find((h) => h.source === '**/*.html');
+    const assetsHeader = headers.find((h) => h.source === '/assets/**');
+    assert.ok(rootHeader?.headers.some((x) => x.key === 'Cache-Control' && x.value.includes('no-cache') && x.value.includes('no-store')), 'Root / must send no-cache, no-store');
+    assert.ok(htmlHeader?.headers.some((x) => x.key === 'Cache-Control' && x.value.includes('no-cache') && x.value.includes('no-store')), '**/*.html must send no-cache, no-store');
+    assert.ok(assetsHeader?.headers.some((x) => x.key === 'Cache-Control' && x.value.includes('immutable')), '/assets/** hashed bundles must remain immutable');
+
+    // Fallback phone synced across index.html, whatsapp.ts, tabaSeed.ts
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('"+201092094458"'), 'index.html JSON-LD telephone must match current production phone');
+    assert.equal(TABA_WHATSAPP_LOCAL, '01092094458', 'whatsapp.ts local fallback must match current production phone');
+    assert.equal(TABA_WHATSAPP_INTL, '201092094458', 'whatsapp.ts intl fallback must match current production phone');
+    assert.equal(INITIAL_SETTINGS.whatsappNumber, '01092094458', 'tabaSeed.ts fallback phone must match current production phone');
+
+    // Check that returning-device simulation with pre-populated cart/favorites/profile preserves 100% of user data
+    const mockStorage = new Map<string, string>([
+      ['taba_cart_v1', JSON.stringify([{ productId: 'prod-1', quantity: 2 }])],
+      ['taba_favorites_v1', JSON.stringify(['prod-1', 'prod-2'])],
+      ['taba_saved_customer_address_v1', JSON.stringify({ customerName: 'عميل', customerPhone: '01012345678' })],
+      ['taba_my_orders_v1', JSON.stringify([{ orderNumber: 'TABA-1001' }])],
+      ['taba_settings_cache_v1', JSON.stringify({ whatsappNumber: '01032771185' })],
+      ['taba_banners_cache_v1', JSON.stringify(staleBanners)],
+    ]);
+    // Simulate server sync overwriting ONLY settings & banners cache keys
+    mockStorage.set('taba_settings_cache_v1', JSON.stringify(freshAfterDelete.settings));
+    mockStorage.set('taba_banners_cache_v1', JSON.stringify(freshAfterDelete.banners));
+    assert.equal(JSON.parse(mockStorage.get('taba_settings_cache_v1')!).whatsappNumber, '01092094458');
+    assert.deepEqual(JSON.parse(mockStorage.get('taba_banners_cache_v1')!), []);
+    assert.equal(JSON.parse(mockStorage.get('taba_cart_v1')!).length, 1);
+    assert.equal(JSON.parse(mockStorage.get('taba_favorites_v1')!).length, 2);
+    assert.equal(JSON.parse(mockStorage.get('taba_saved_customer_address_v1')!).customerPhone, '01012345678');
+    assert.equal(JSON.parse(mockStorage.get('taba_my_orders_v1')!).length, 1);
+
+    console.log('[PASS] 19. Stale cache fix (fresh, returning, empty banners, offline->online recovery, protected user data & hosting headers) verified.');
   }
 
   console.log('\nAll automated unit & invariant checks PASSED.');

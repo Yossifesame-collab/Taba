@@ -14,6 +14,10 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { buildQuickWhatsAppProductOrderUrl } from '../../utils/whatsapp';
+import {
+  getSizeSelectorLabel,
+  requiresExplicitSizeSelection,
+} from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 
 interface ProductDetailModalProps {
@@ -37,7 +41,8 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   } = useTaba();
 
   const [selectedColorIdx, setSelectedColorIdx] = useState(0);
-  const [selectedSizeIdx, setSelectedSizeIdx] = useState(0);
+  const [selectedSizeIdx, setSelectedSizeIdx] = useState<number | null>(null);
+  const [sizeError, setSizeError] = useState<string | null>(null);
   const [qty, setQty] = useState(1);
   const [addedToBag, setAddedToBag] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
@@ -49,12 +54,17 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
   useEffect(() => {
     setSelectedColorIdx(0);
-    setSelectedSizeIdx(0);
+    setSelectedSizeIdx(
+      product && !requiresExplicitSizeSelection(product) && (product.sizeOptions?.length ?? 0) > 0
+        ? 0
+        : null
+    );
+    setSizeError(null);
     setQty(1);
     setAddedToBag(false);
     setZoomOpen(false);
     setAlertFeedback(null);
-  }, [product?.id]);
+  }, [product?.id, product?.requireSizeSelection, product?.sizeOptions?.length]);
 
   useEffect(() => {
     if (!product) return;
@@ -74,8 +84,9 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
   const isUnavailable = product ? product.availability === 'غير متوفر' : false;
   const colorOptions = product?.colorOptions ?? [];
   const sizeOptions = product?.sizeOptions ?? [];
+  const mustChooseSize = product ? requiresExplicitSizeSelection(product) : false;
   const selectedColor = colorOptions[selectedColorIdx];
-  const selectedSize = sizeOptions[selectedSizeIdx];
+  const selectedSize = selectedSizeIdx !== null ? sizeOptions[selectedSizeIdx] : undefined;
   const unitPriceDelta = selectedSize?.priceDelta ?? 0;
   const effectiveUnitPrice = (product?.internalPrice ?? 0) + unitPriceDelta;
   const effectiveTotalPrice = effectiveUnitPrice * qty;
@@ -110,6 +121,11 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
 
   const handleAddKeepBrowsing = () => {
     if (!product || isUnavailable || !settings.isAcceptingOrders) return;
+    if (mustChooseSize && !selectedSize) {
+      setSizeError('يرجى اختيار المقاس قبل الإضافة للسلة.');
+      return;
+    }
+    setSizeError(null);
     addToCart(product.id, qty, {
       selectedColor: selectedColor?.name,
       selectedSize: selectedSize?.label,
@@ -182,7 +198,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <ProductVisual
                   visualKind={product.visualKind}
                   imageUrl={product.imageUrl}
-                  alt={product.name}
+                  alt={product.imageAlt || product.name}
                   fit="contain"
                 />
 
@@ -221,7 +237,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               {/* Product Content Block */}
               <div className="p-5 sm:p-6 space-y-4">
                 <div>
-                  <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                     <span className="font-semibold text-[#1554b9] dark:text-blue-300">
                       {categoryName}
                     </span>
@@ -237,17 +253,19 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                     >
                       {product.availability}
                     </span>
-                    {product.unitOrSize && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span>{product.unitOrSize}</span>
-                      </>
-                    )}
                   </div>
 
                   <h2 className="mt-1.5 text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white leading-snug">
                     {product.name}
                   </h2>
+
+                  {product.unitOrSize && (
+                    <div className="mt-2">
+                      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-xs font-extrabold text-[#1554b9] dark:text-blue-300">
+                        {getSizeSelectorLabel(product)}: {product.unitOrSize}
+                      </span>
+                    </div>
+                  )}
 
                   <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                     {product.shortDescription}
@@ -302,8 +320,21 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 {/* Sizes / Volumes */}
                 {sizeOptions.length > 0 && (
                   <div className="space-y-2">
-                    <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300">
-                      المقاسات / الأحجام
+                    <div className="flex items-center justify-between gap-2 text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300">
+                      <span>
+                        {mustChooseSize
+                          ? `اختر ${getSizeSelectorLabel(product)} *`
+                          : `${getSizeSelectorLabel(product)} المتاحة`}
+                      </span>
+                      {selectedSize ? (
+                        <span className="text-xs font-extrabold text-[#1554b9] dark:text-blue-300">
+                          المختار: {selectedSize.label}
+                        </span>
+                      ) : mustChooseSize ? (
+                        <span className="text-[11px] font-bold text-[#d9273e]">
+                          إلزامي قبل الإضافة
+                        </span>
+                      ) : null}
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
                       {sizeOptions.map((sz, idx) => {
@@ -313,8 +344,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                           <button
                             key={`${sz.label}-${idx}`}
                             type="button"
-                            onClick={() => setSelectedSizeIdx(idx)}
-                            className={`min-w-[54px] px-3 py-1.5 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
+                            onClick={() => {
+                              setSelectedSizeIdx(idx);
+                              setSizeError(null);
+                            }}
+                            aria-pressed={active}
+                            className={`min-w-[64px] px-3.5 py-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
                               active
                                 ? 'bg-[#1554b9] border-[#1554b9] text-white shadow-xs'
                                 : 'bg-slate-50 dark:bg-[#191f2c] border-slate-200 dark:border-[#2a3245] text-slate-800 dark:text-slate-200 hover:border-[#1554b9]'
@@ -334,6 +369,14 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                         );
                       })}
                     </div>
+                    {sizeError && (
+                      <div
+                        role="alert"
+                        className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 px-3 py-2 text-xs font-bold text-[#d9273e] dark:text-rose-300"
+                      >
+                        {sizeError}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -509,7 +552,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
               </button>
               <img
                 src={product.imageUrl}
-                alt={product.name}
+                alt={product.imageAlt || product.name}
                 className="max-w-full max-h-[90vh] object-contain rounded-xl bg-white p-2"
                 referrerPolicy="no-referrer"
               />

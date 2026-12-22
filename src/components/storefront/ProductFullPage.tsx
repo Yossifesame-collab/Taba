@@ -27,6 +27,11 @@ import {
 } from '../../utils/whatsapp';
 import { ProductVisual } from '../ProductVisual';
 import { normalizePhoneDigits } from '../../utils/phone';
+import {
+  getSizeSelectorLabel,
+  isProductPublishedToStorefront,
+  requiresExplicitSizeSelection,
+} from '../../utils/productVariants';
 
 interface ProductFullPageProps {
   product: Product;
@@ -67,9 +72,14 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
     return list;
   }, [product.imageUrl, product.galleryImages]);
 
+  const mustChooseSize = requiresExplicitSizeSelection(product);
+  const sizeKindLabel = getSizeSelectorLabel(product);
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
   const [selectedColorIdx, setSelectedColorIdx] = useState(0);
-  const [selectedSizeIdx, setSelectedSizeIdx] = useState(0);
+  const [selectedSizeIdx, setSelectedSizeIdx] = useState<number | null>(() =>
+    !requiresExplicitSizeSelection(product) && (product.sizeOptions?.length ?? 0) > 0 ? 0 : null
+  );
+  const [sizeError, setSizeError] = useState<string | null>(null);
   const [qty, setQty] = useState(1);
   const [copied, setCopied] = useState(false);
   const [addedToBag, setAddedToBag] = useState(false);
@@ -89,7 +99,10 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
   useEffect(() => {
     setSelectedImageIdx(0);
     setSelectedColorIdx(0);
-    setSelectedSizeIdx(0);
+    setSelectedSizeIdx(
+      !requiresExplicitSizeSelection(product) && (product.sizeOptions?.length ?? 0) > 0 ? 0 : null
+    );
+    setSizeError(null);
     setQty(1);
     setCopied(false);
     setAddedToBag(false);
@@ -97,7 +110,36 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
     setReviewSubmitted(false);
     setAlertFeedback(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
-  }, [product.id]);
+  }, [product.id, product.requireSizeSelection, product.sizeOptions?.length]);
+
+  useEffect(() => {
+    const prevTitle = document.title;
+    const setMeta = (selector: string, content: string) => {
+      const el = document.querySelector(selector);
+      const prev = el?.getAttribute('content') ?? null;
+      if (el) el.setAttribute('content', content);
+      return { el, prev };
+    };
+    const nextTitle = product.seoTitle || `${product.name} | معرض طابا`;
+    const nextDesc =
+      product.seoDescription ||
+      product.shortDescription ||
+      `اطلب ${product.name} من معرض طابا مع مراجعة السعر والتوفر قبل التوصيل.`;
+    document.title = nextTitle;
+    const saved = [
+      setMeta('meta[name="description"]', nextDesc),
+      setMeta('meta[property="og:title"]', nextTitle),
+      setMeta('meta[property="og:description"]', nextDesc),
+    ];
+    return () => {
+      document.title = prevTitle;
+      for (const entry of saved) {
+        if (entry.el && entry.prev !== null) {
+          entry.el.setAttribute('content', entry.prev);
+        }
+      }
+    };
+  }, [product.id, product.name, product.seoTitle, product.seoDescription, product.shortDescription]);
 
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
@@ -115,7 +157,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
       .filter(
         (p) =>
           p.id !== product.id &&
-          p.isVisible &&
+          isProductPublishedToStorefront(p) &&
           (p.categoryId === product.categoryId || p.visualKind === product.visualKind)
       )
       .sort((a, b) => {
@@ -148,7 +190,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
     : null;
 
   const selectedColor = colorOptions[selectedColorIdx];
-  const selectedSize = sizeOptions[selectedSizeIdx];
+  const selectedSize = selectedSizeIdx !== null ? sizeOptions[selectedSizeIdx] : undefined;
   const unitPriceDelta = selectedSize?.priceDelta ?? 0;
   const effectiveUnitPrice = product.internalPrice + unitPriceDelta;
   const effectiveTotalPrice = effectiveUnitPrice * qty;
@@ -173,6 +215,11 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
 
   const handleAddToCart = () => {
     if (isUnavailable || !settings.isAcceptingOrders) return;
+    if (mustChooseSize && !selectedSize) {
+      setSizeError('يرجى اختيار المقاس قبل الإضافة للسلة.');
+      return;
+    }
+    setSizeError(null);
     addToCart(product.id, qty, {
       selectedColor: selectedColor?.name,
       selectedSize: selectedSize?.label,
@@ -184,6 +231,11 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
 
   const handleOrderNow = () => {
     if (isUnavailable || !settings.isAcceptingOrders) return;
+    if (mustChooseSize && !selectedSize) {
+      setSizeError('يرجى اختيار المقاس قبل إتمام الطلب.');
+      return;
+    }
+    setSizeError(null);
     addToCart(product.id, qty, {
       selectedColor: selectedColor?.name,
       selectedSize: selectedSize?.label,
@@ -333,7 +385,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
               <ProductVisual
                 visualKind={product.visualKind}
                 imageUrl={activeImageUrl}
-                alt={product.name}
+                alt={product.imageAlt || product.name}
                 fit="contain"
               />
 
@@ -386,7 +438,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                   >
                     <img
                       src={imgUrl}
-                      alt={`${product.name} صورة ${idx + 1}`}
+                      alt={`${product.imageAlt || product.name} صورة ${idx + 1}`}
                       className="w-full h-full object-contain"
                       referrerPolicy="no-referrer"
                     />
@@ -423,11 +475,19 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                     </span>
                   </>
                 )}
-                {product.unitOrSize && (
+                {product.subCategory && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="font-semibold text-slate-700 dark:text-slate-300">
-                      {product.unitOrSize}
+                    <span className="font-semibold text-slate-600 dark:text-slate-300">
+                      {product.subCategory}
+                    </span>
+                  </>
+                )}
+                {product.brand && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-bold text-slate-700 dark:text-slate-200">
+                      {product.brand}
                     </span>
                   </>
                 )}
@@ -436,6 +496,14 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
               <h1 className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-white leading-snug">
                 {product.name}
               </h1>
+
+              {product.unitOrSize && (
+                <div className="pt-0.5">
+                  <span className="inline-flex items-center px-3 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-xs sm:text-sm font-extrabold text-[#1554b9] dark:text-blue-300">
+                    {sizeKindLabel}: {product.unitOrSize}
+                  </span>
+                </div>
+              )}
 
               <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
                 {product.shortDescription}
@@ -491,8 +559,17 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
             {/* Interactive Sizes / Volumes Selector (with optional +priceDelta) */}
             {sizeOptions.length > 0 && (
               <div className="space-y-2.5 pt-1">
-                <div className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                  المقاسات والأحجام المتاحة
+                <div className="flex items-center justify-between gap-2 text-sm font-bold text-slate-700 dark:text-slate-200">
+                  <span>
+                    {mustChooseSize ? `اختر ${sizeKindLabel} *` : `${sizeKindLabel} المتاحة`}
+                  </span>
+                  {selectedSize ? (
+                    <span className="text-xs font-extrabold text-[#1554b9] dark:text-blue-300">
+                      المختار: {selectedSize.label}
+                    </span>
+                  ) : mustChooseSize ? (
+                    <span className="text-xs font-bold text-[#d9273e]">إلزامي قبل الإضافة</span>
+                  ) : null}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {sizeOptions.map((sz, idx) => {
@@ -502,8 +579,12 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                       <button
                         key={`${sz.label}-${idx}`}
                         type="button"
-                        onClick={() => setSelectedSizeIdx(idx)}
-                        className={`min-w-[60px] px-3.5 py-2 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
+                        onClick={() => {
+                          setSelectedSizeIdx(idx);
+                          setSizeError(null);
+                        }}
+                        aria-pressed={active}
+                        className={`min-w-[70px] px-4 py-2.5 rounded-xl border text-center transition-all cursor-pointer flex flex-col items-center justify-center ${
                           active
                             ? 'bg-[#1554b9] border-[#1554b9] text-white shadow-sm'
                             : 'bg-slate-50 dark:bg-[#16203a] border-slate-200 dark:border-[#29365a] text-slate-800 dark:text-slate-200 hover:border-[#1554b9]'
@@ -525,6 +606,14 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                     );
                   })}
                 </div>
+                {sizeError && (
+                  <div
+                    role="alert"
+                    className="rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/60 px-3.5 py-2 text-xs font-bold text-[#d9273e] dark:text-rose-300"
+                  >
+                    {sizeError}
+                  </div>
+                )}
               </div>
             )}
 
@@ -770,7 +859,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
           </h2>
           {product.unitOrSize && (
             <div className="text-xs sm:text-sm font-bold text-[#1554b9] dark:text-blue-300">
-              الحجم / العبوة / النوع: {product.unitOrSize}
+              {sizeKindLabel}: {product.unitOrSize}
             </div>
           )}
           {product.details && (
@@ -802,7 +891,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                   <ProductVisual
                     visualKind={alt.visualKind}
                     imageUrl={alt.imageUrl}
-                    alt={alt.name}
+                    alt={alt.imageAlt || alt.name}
                     fit="contain"
                   />
                 </div>
@@ -941,7 +1030,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
           </button>
           <img
             src={activeImageUrl}
-            alt={product.name}
+            alt={product.imageAlt || product.name}
             className="max-w-full max-h-[90vh] object-contain rounded-2xl bg-white p-2"
             referrerPolicy="no-referrer"
           />

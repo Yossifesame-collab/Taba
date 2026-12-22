@@ -38,6 +38,8 @@ export const AdminReturns: React.FC<AdminReturnsProps> = ({ focusedReturnId }) =
     updateReturnRequestDetails,
     createStaffReturnRequest,
     restockReturnedItem,
+    hasMoreReturnRequests,
+    loadMoreReturnRequests,
   } = useTaba();
 
   const [searchQuery, setSearchQuery] = useState('');
@@ -490,6 +492,15 @@ export const AdminReturns: React.FC<AdminReturnsProps> = ({ focusedReturnId }) =
                 </div>
               </button>
             ))
+          )}
+          {hasMoreReturnRequests && (
+            <button
+              type="button"
+              onClick={loadMoreReturnRequests}
+              className="w-full py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-[#1D4ED8] cursor-pointer"
+            >
+              تحميل المزيد من المرتجعات (عرض {returnRequests.length}+)
+            </button>
           )}
         </div>
 

@@ -1,7 +1,7 @@
 import { BusinessHoursConfig, Order } from '../types/taba';
 
-export const TABA_WHATSAPP_LOCAL = '01032771185';
-export const TABA_WHATSAPP_INTL = '201032771185';
+export const TABA_WHATSAPP_LOCAL = '01092094458';
+export const TABA_WHATSAPP_INTL = '201092094458';
 
 export function formatEgyptWhatsAppNumber(phone: string): string {
   const digits = phone.replace(/\D/g, '');

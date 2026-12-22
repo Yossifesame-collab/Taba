@@ -30,7 +30,7 @@ const targetDbId =
     ? activeFirebaseConfig.firestoreDatabaseId
     : undefined;
 
-function isInsideIframe(): boolean {
+function isEmbeddedIframe(): boolean {
   try {
     return typeof window !== 'undefined' && window.self !== window.top;
   } catch {
@@ -39,9 +39,16 @@ function isInsideIframe(): boolean {
 }
 
 function createFirestoreInstance() {
-  const settings = isInsideIframe()
-    ? { experimentalForceLongPolling: true }
-    : { experimentalAutoDetectLongPolling: true };
+  const settings = isEmbeddedIframe()
+    ? {
+        experimentalForceLongPolling: true,
+        experimentalLongPollingOptions: { timeoutSeconds: 25 },
+        ignoreUndefinedProperties: true,
+      }
+    : {
+        experimentalAutoDetectLongPolling: true,
+        ignoreUndefinedProperties: true,
+      };
   try {
     return targetDbId
       ? initializeFirestore(app, settings, targetDbId)
@@ -277,12 +284,13 @@ export function isTransientFirestoreOfflineError(error: unknown): boolean {
 
 export async function getDocWithRetry<T = DocumentData>(
   ref: DocumentReference<T>,
-  maxAttempts = 4
+  maxAttempts = 4,
+  fromServer = false
 ): Promise<DocumentSnapshot<T>> {
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      return await getDoc(ref);
+      return fromServer ? await getDocFromServer(ref) : await getDoc(ref);
     } catch (error) {
       lastError = error;
       if (!isTransientFirestoreOfflineError(error) || attempt === maxAttempts - 1) {

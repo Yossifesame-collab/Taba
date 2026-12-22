@@ -3,6 +3,7 @@ import { Clock, Eye, Flame, ShoppingBag, Tag, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
+import { isProductPublishedToStorefront } from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 
 interface OffersModalProps {
@@ -36,7 +37,7 @@ export const OffersModal: React.FC<OffersModalProps> = ({
     const now = Date.now();
     return products.filter(
       (p) =>
-        p.isVisible &&
+        isProductPublishedToStorefront(p) &&
         p.isOffer &&
         (!p.offerExpiresAt || new Date(p.offerExpiresAt).getTime() > now)
     );

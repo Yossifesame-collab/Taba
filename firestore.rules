@@ -164,7 +164,9 @@ service cloud.firestore {
           'id', 'name', 'shortDescription', 'categoryId', 'availability',
           'stockQty', 'lowStockThreshold', 'internalPrice', 'isNew', 'isOffer',
           'offerStartsAt', 'offerExpiresAt', 'isFeaturedPick', 'requestCount',
-          'isVisible', 'visualKind', 'unitOrSize', 'details',
+          'isVisible', 'visualKind', 'unitOrSize', 'brand', 'subCategory',
+          'seoTitle', 'seoDescription', 'imageAlt', 'requireSizeSelection',
+          'catalogReviewStatus', 'missingInfoNotes', 'details',
           'colorOptions', 'sizeOptions', 'galleryImages', 'imageUrl', 'createdAt'
         ])
         && isValidId(data.id)
@@ -184,6 +186,14 @@ service cloud.firestore {
         && data.isVisible is bool
         && data.visualKind is string && data.visualKind.size() <= 40
         && (!('unitOrSize' in data) || (data.unitOrSize is string && data.unitOrSize.size() <= 80))
+        && (!('brand' in data) || (data.brand is string && data.brand.size() <= 100))
+        && (!('subCategory' in data) || (data.subCategory is string && data.subCategory.size() <= 100))
+        && (!('seoTitle' in data) || (data.seoTitle is string && data.seoTitle.size() <= 160))
+        && (!('seoDescription' in data) || (data.seoDescription is string && data.seoDescription.size() <= 320))
+        && (!('imageAlt' in data) || (data.imageAlt is string && data.imageAlt.size() <= 180))
+        && (!('requireSizeSelection' in data) || data.requireSizeSelection is bool)
+        && (!('catalogReviewStatus' in data) || data.catalogReviewStatus in ['approved', 'needs_review'])
+        && (!('missingInfoNotes' in data) || (data.missingInfoNotes is string && data.missingInfoNotes.size() <= 500))
         && (!('details' in data) || (data.details is string && data.details.size() <= 1200))
         && (!('colorOptions' in data) || (data.colorOptions is list && data.colorOptions.size() <= 12))
         && (!('sizeOptions' in data) || (data.sizeOptions is list && data.sizeOptions.size() <= 12))
@@ -329,33 +339,131 @@ service cloud.firestore {
         && sub.status in ['pending', 'accepted', 'rejected'];
     }
 
-    function isValidOrderItem(item, requireZeroPrice, forbidSubstitute) {
-      return item is map
-        && item.keys().hasAll(['productId', 'productName', 'quantity', 'internalUnitPrice'])
-        && item.keys().hasOnly(['productId', 'productName', 'quantity', 'internalUnitPrice', 'substitute'])
-        && isValidId(item.productId)
-        && item.productName is string && item.productName.size() >= 1 && item.productName.size() <= 160
-        && item.quantity is int && item.quantity >= 1 && item.quantity <= 500
-        && item.internalUnitPrice is number && item.internalUnitPrice >= 0
-        && (!requireZeroPrice || item.internalUnitPrice == 0)
+    function isValidOrderItemProps(item, requireZeroPrice, forbidSubstitute) {
+      let ks = item.keys().size();
+      let pid = item.productId;
+      let pn = item.productName;
+      let q = item.quantity;
+      let p = item.internalUnitPrice;
+      return ks >= 4 && ks <= 6
+        && 'productId' in item && 'productName' in item && 'quantity' in item && 'internalUnitPrice' in item
+        && item.keys().hasOnly(['productId', 'productName', 'quantity', 'selectedSize', 'internalUnitPrice', 'substitute'])
+        && pid is string && pid.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && pn is string && pn.size() >= 1 && pn.size() <= 160
+        && q is int && q >= 1 && q <= 500
+        && (!('selectedSize' in item) || (item.selectedSize is string && item.selectedSize.size() >= 1 && item.selectedSize.size() <= 40))
+        && p is number && (requireZeroPrice ? p == 0 : p >= 0)
         && (!('substitute' in item) || (!forbidSubstitute && isValidSubstitute(item.substitute)));
     }
 
-    function isValidOrderItems(items, requireZeroPrice, forbidSubstitute) {
+    function isValidOrderItem(item, requireZeroPrice, forbidSubstitute) {
+      return item is map && isValidOrderItemProps(item, requireZeroPrice, forbidSubstitute);
+    }
+
+    // Ultra-lean zero-trust guest item check (NO hasAll/hasOnly list literals, stays far below 1,000 expressions for 10 items/chunk).
+    // Strictly requires {productId, productName, quantity, internalUnitPrice} with optional {selectedSize} only; forbids substitute and all unknown keys.
+    function isValidGuestItemProps(it) {
+      let ks = it.keys().size();
+      let pid = it.productId;
+      let pn = it.productName;
+      let q = it.quantity;
+      let p = it.internalUnitPrice;
+      return ks >= 4 && ks <= 5
+        && 'productId' in it && 'productName' in it && 'quantity' in it && 'internalUnitPrice' in it
+        && pid is string && pid.matches('^[a-zA-Z0-9_\\-]{1,128}$')
+        && pn is string && pn.size() > 0 && pn.size() <= 160
+        && q is int && q >= 1 && q <= 500
+        && p is number && p == 0
+        && (ks == 4 || ('selectedSize' in it && it.selectedSize is string && it.selectedSize.size() > 0 && it.selectedSize.size() <= 40));
+    }
+
+    function isValidGuestItem(it) {
+      return it is map && isValidGuestItemProps(it);
+    }
+
+    function isValidGuestChunkItemsList(items) {
+      let n = items.size();
+      return n >= 1 && n <= 10
+        && isValidGuestItem(items[0])
+        && (n <= 1 || isValidGuestItem(items[1]))
+        && (n <= 2 || isValidGuestItem(items[2]))
+        && (n <= 3 || isValidGuestItem(items[3]))
+        && (n <= 4 || isValidGuestItem(items[4]))
+        && (n <= 5 || isValidGuestItem(items[5]))
+        && (n <= 6 || isValidGuestItem(items[6]))
+        && (n <= 7 || isValidGuestItem(items[7]))
+        && (n <= 8 || isValidGuestItem(items[8]))
+        && (n <= 9 || isValidGuestItem(items[9]));
+    }
+
+    function isValidGuestChunkItems(items) {
+      return items is list && isValidGuestChunkItemsList(items);
+    }
+
+    function orderItemChunkItems(orderId, chunkIdx) {
+      return getAfter(/databases/$(database)/documents/orders/$(orderId)/item_chunks/$(chunkIdx)).data.items;
+    }
+
+    function orderItemGroupItems(orderId, groupIdx) {
+      return getAfter(/databases/$(database)/documents/orders/$(orderId)/item_groups/$(groupIdx)).data.items;
+    }
+
+    function isValidGroup0Concat(items, orderId) {
+      let n = items.size();
+      let c0 = orderItemChunkItems(orderId, '0');
+      let c1 = orderItemChunkItems(orderId, '1');
+      return n >= 11 && n <= 50
+        && (n <= 20
+          ? items == c0.concat(c1)
+          : (n <= 30
+            ? items == c0.concat(c1).concat(orderItemChunkItems(orderId, '2'))
+            : (n <= 40
+              ? items == c0.concat(c1).concat(orderItemChunkItems(orderId, '2')).concat(orderItemChunkItems(orderId, '3'))
+              : items == c0.concat(c1).concat(orderItemChunkItems(orderId, '2')).concat(orderItemChunkItems(orderId, '3')).concat(orderItemChunkItems(orderId, '4')))));
+    }
+
+    function isValidGroup1Concat(items, orderId) {
+      let n = items.size();
+      let c5 = orderItemChunkItems(orderId, '5');
+      return n >= 1 && n <= 50
+        && (n <= 10
+          ? items == c5
+          : (n <= 20
+            ? items == c5.concat(orderItemChunkItems(orderId, '6'))
+            : (n <= 30
+              ? items == c5.concat(orderItemChunkItems(orderId, '6')).concat(orderItemChunkItems(orderId, '7'))
+              : (n <= 40
+                ? items == c5.concat(orderItemChunkItems(orderId, '6')).concat(orderItemChunkItems(orderId, '7')).concat(orderItemChunkItems(orderId, '8'))
+                : items == c5.concat(orderItemChunkItems(orderId, '6')).concat(orderItemChunkItems(orderId, '7')).concat(orderItemChunkItems(orderId, '8')).concat(orderItemChunkItems(orderId, '9'))))));
+    }
+
+    function guestOrderItemsMatchChunks(items, orderId) {
+      let n = items.size();
       return items is list
-        && items.size() >= 1
-        && items.size() <= 30
+        && n >= 1 && n <= 100
+        && (n <= 10
+          ? items == orderItemChunkItems(orderId, '0')
+          : (n <= 50
+            ? items == orderItemGroupItems(orderId, '0')
+            : items == orderItemGroupItems(orderId, '0').concat(orderItemGroupItems(orderId, '1'))));
+    }
+
+    function isValidOrderItems(items, requireZeroPrice, forbidSubstitute) {
+      let n = items.size();
+      return items is list
+        && n >= 1
+        && n <= 100
         && isValidOrderItem(items[0], requireZeroPrice, forbidSubstitute)
-        && (items.size() <= 1 || isValidOrderItem(items[1], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 2 || isValidOrderItem(items[2], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 3 || isValidOrderItem(items[3], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 4 || isValidOrderItem(items[4], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 5 || isValidOrderItem(items[5], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 6 || isValidOrderItem(items[6], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 7 || isValidOrderItem(items[7], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 8 || isValidOrderItem(items[8], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 9 || isValidOrderItem(items[9], requireZeroPrice, forbidSubstitute))
-        && (items.size() <= 1 || isValidOrderItem(items[items.size() - 1], requireZeroPrice, forbidSubstitute));
+        && (n <= 1 || isValidOrderItem(items[1], requireZeroPrice, forbidSubstitute))
+        && (n <= 2 || isValidOrderItem(items[2], requireZeroPrice, forbidSubstitute))
+        && (n <= 3 || isValidOrderItem(items[3], requireZeroPrice, forbidSubstitute))
+        && (n <= 4 || isValidOrderItem(items[4], requireZeroPrice, forbidSubstitute))
+        && (n <= 5 || isValidOrderItem(items[5], requireZeroPrice, forbidSubstitute))
+        && (n <= 6 || isValidOrderItem(items[6], requireZeroPrice, forbidSubstitute))
+        && (n <= 7 || isValidOrderItem(items[7], requireZeroPrice, forbidSubstitute))
+        && (n <= 8 || isValidOrderItem(items[8], requireZeroPrice, forbidSubstitute))
+        && (n <= 9 || isValidOrderItem(items[9], requireZeroPrice, forbidSubstitute))
+        && (n <= 10 || isValidOrderItem(items[n - 1], requireZeroPrice, forbidSubstitute));
     }
 
     function isValidHistoryEntry(entry) {
@@ -378,13 +486,14 @@ service cloud.firestore {
     }
 
     function isValidOrderBase(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'id', 'orderNumber', 'customerName', 'customerPhone', 'zoneId', 'zoneName',
           'detailedAddress', 'landmark', 'notes', 'deliveryFee', 'reviewedDiscount',
           'priceReviewedByStaff', 'customerApprovedTotal', 'paymentMethod',
           'status', 'items', 'history', 'createdAt', 'serverCreatedAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'id', 'orderNumber', 'customerName', 'customerPhone', 'zoneId', 'zoneName',
           'addressType', 'streetName', 'buildingNumber', 'floorNumber', 'apartmentNumber',
           'locationUrl', 'detailedAddress', 'landmark', 'notes', 'couponCode',
@@ -424,7 +533,7 @@ service cloud.firestore {
         && data.deliveryFee == zone.fee;
     }
 
-    function isValidGuestOrderCreate(data) {
+    function isValidGuestOrderCreate(orderId, data) {
       let zonePath = /databases/$(database)/documents/zones/$(data.zoneId);
       return data.status == 'طلب جديد'
         && data.priceReviewedByStaff == false
@@ -439,20 +548,22 @@ service cloud.firestore {
         && isValidPhoneId(data.customerPhone)
         && ('trackingKey' in data) && isValidSha256Hex(data.trackingKey)
         && ('actionAuthHash' in data) && isValidSha256Hex(data.actionAuthHash)
+        && guestOrderItemsMatchChunks(data.items, orderId)
         && exists(zonePath)
+        && isValidGuestOrderCreateInner(data, get(zonePath).data)
         && exists(/databases/$(database)/documents/products/$(data.items[0].productId))
         && (!('couponCode' in data) || couponExists(data.couponCode))
-        && existsAfter(/databases/$(database)/documents/order_tracking/$(data.trackingKey))
-        && isValidGuestOrderCreateInner(data, get(zonePath).data);
+        && existsAfter(/databases/$(database)/documents/order_tracking/$(data.trackingKey));
     }
 
     function isValidOrderTracking(data) {
-      return data.keys().hasAll([
+      let k = data.keys();
+      return k.hasAll([
           'orderId', 'orderNumber', 'customerName', 'zoneName', 'detailedAddress',
           'landmark', 'notes', 'deliveryFee', 'reviewedDiscount',
           'priceReviewedByStaff', 'customerApprovedTotal', 'status', 'items', 'history', 'createdAt'
         ])
-        && data.keys().hasOnly([
+        && k.hasOnly([
           'orderId', 'orderNumber', 'customerName', 'zoneName', 'addressType',
           'detailedAddress', 'landmark', 'locationUrl', 'notes', 'couponCode',
           'deliveryFee', 'reviewedDiscount', 'reviewedTotal', 'priceReviewedByStaff',
@@ -496,6 +607,7 @@ service cloud.firestore {
         && track.items == ord.items
         && track.history == ord.history
         && track.createdAt == ord.createdAt
+        && ord.serverCreatedAt == request.time
         && (!('couponCode' in ord) ? !('couponCode' in track) : ('couponCode' in track && track.couponCode == ord.couponCode));
     }
 
@@ -511,6 +623,8 @@ service cloud.firestore {
         && !('lastCustomerActionId' in track)
         && ('trackingKey' in track) && track.trackingKey == trackingId
         && ('actionAuthHash' in track) && isValidSha256Hex(track.actionAuthHash)
+        && track.items is list && track.items.size() >= 1 && track.items.size() <= 100
+        && !exists(ordPath)
         && existsAfter(ordPath)
         && trackingMatchesOrderOnCreate(trackingId, track, getAfter(ordPath).data);
     }
@@ -547,7 +661,7 @@ service cloud.firestore {
           && (track.items.size() <= 2 || track.items[2].internalUnitPrice == 0)
           && (track.items.size() <= 3 || track.items[3].internalUnitPrice == 0)
           && (track.items.size() <= 4 || track.items[4].internalUnitPrice == 0)
-          && track.items[track.items.size() - 1].internalUnitPrice == 0
+          && (track.items.size() <= 5 || track.items[track.items.size() - 1].internalUnitPrice == 0)
         ))
         && track.diff(prev).affectedKeys().hasOnly(['detailedAddress', 'landmark', 'notes', 'items', 'history', 'actionAuthHash', 'customerActionCount', 'lastCustomerActionId', 'updatedAt'])
       ) || (
@@ -684,7 +798,7 @@ service cloud.firestore {
         && (items.size() <= 2 || isValidReturnedItem(items[2], forbidRestocked))
         && (items.size() <= 3 || isValidReturnedItem(items[3], forbidRestocked))
         && (items.size() <= 4 || isValidReturnedItem(items[4], forbidRestocked))
-        && (items.size() <= 1 || isValidReturnedItem(items[items.size() - 1], forbidRestocked));
+        && (items.size() <= 5 || isValidReturnedItem(items[items.size() - 1], forbidRestocked));
     }
 
     function isValidReturnRequest(data) {
@@ -937,7 +1051,7 @@ service cloud.firestore {
         && incoming().serverCreatedAt == request.time
         && isValidOrderHistory(incoming().history)
         && (
-          (isValidOrderItems(incoming().items, true, true) && isValidGuestOrderCreate(incoming()))
+          isValidGuestOrderCreate(orderId, incoming())
           || (isOwner() && isValidOrderItems(incoming().items, false, false))
         );
       allow update: if isValidId(orderId)
@@ -956,6 +1070,37 @@ service cloud.firestore {
           )
         );
       allow delete: if isValidId(orderId) && isOwner();
+
+      // Atomic write-time validation proofs (10 items/chunk, 100% of items validated even up to 100 items)
+      match /item_chunks/{chunkIdx} {
+        allow get, list: if isValidId(orderId) && isOwner();
+        allow create: if isValidId(orderId)
+          && chunkIdx in ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+          && !exists(/databases/$(database)/documents/orders/$(orderId))
+          && existsAfter(/databases/$(database)/documents/orders/$(orderId))
+          && incoming().keys().size() == 1
+          && 'items' in incoming()
+          && isValidGuestChunkItems(incoming().items);
+        allow update: if false;
+        allow delete: if isValidId(orderId) && isOwner();
+      }
+
+      // Level-2 aggregation proofs (5 chunks/group, max 2 groups for 100 items -> stays under 10 per-doc / 20 per-batch getAfter limits)
+      match /item_groups/{groupIdx} {
+        allow get, list: if isValidId(orderId) && isOwner();
+        allow create: if isValidId(orderId)
+          && groupIdx in ['0', '1']
+          && !exists(/databases/$(database)/documents/orders/$(orderId))
+          && existsAfter(/databases/$(database)/documents/orders/$(orderId))
+          && incoming().keys().size() == 1
+          && 'items' in incoming()
+          && incoming().items is list
+          && (groupIdx == '0'
+            ? isValidGroup0Concat(incoming().items, orderId)
+            : isValidGroup1Concat(incoming().items, orderId));
+        allow update: if false;
+        allow delete: if isValidId(orderId) && isOwner();
+      }
     }
 
     // Keyed private order tracking lookup via secret-derived capability trackingKey (SHA-256 hex) -> NO list allowed
@@ -968,7 +1113,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isValidOrderHistory(incoming().history)
         && (
-          (isValidOrderItems(incoming().items, true, true) && isValidGuestOrderTrackingCreate(trackingId, incoming()))
+          isValidGuestOrderTrackingCreate(trackingId, incoming())
           || (
             (isBootstrappedOwnerClaim() || hasPerm('manageOrders'))
             && isValidOrderItems(incoming().items, false, false)

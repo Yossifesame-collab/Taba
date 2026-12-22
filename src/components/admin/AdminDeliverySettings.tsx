@@ -43,6 +43,8 @@ export const AdminDeliverySettings: React.FC = () => {
     exportJsonBackup,
     importJsonBackup,
     currentStaff,
+    hasMoreComplaints,
+    loadMoreComplaints,
   } = useTaba();
   const isOwner = currentStaff?.role === 'owner';
 
@@ -596,6 +598,17 @@ export const AdminDeliverySettings: React.FC = () => {
                   </select>
                 </div>
               ))}
+              {hasMoreComplaints && (
+                <div className="pt-3 text-center">
+                  <button
+                    type="button"
+                    onClick={loadMoreComplaints}
+                    className="px-4 py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-[#1D4ED8] cursor-pointer"
+                  >
+                    تحميل المزيد من الشكاوى (عرض {complaints.length}+)
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -1,6 +1,21 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, Edit3, ImagePlus, Palette, Plus, Ruler, Search, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ClipboardList,
+  Edit3,
+  ImagePlus,
+  Palette,
+  Plus,
+  Ruler,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
+import { STAGED_CATALOG_UPDATES } from '../../data/catalogUpdateStaging';
 import {
   AvailabilityStatus,
   MissingProductRequest,
@@ -16,6 +31,15 @@ import {
   isValidCategoryId,
   resolveSafeCategoryId,
 } from '../../utils/productCategory';
+import {
+  AdminProductSortOption,
+  STANDARD_BAG_SIZE_OPTIONS,
+  TEMPORARILY_SKIPPED_STAGED_IDS,
+  filterAndSortAdminProducts,
+  getMissingStagedProducts,
+  isBagOrSackCandidate,
+  isProductPublishedToStorefront,
+} from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 
 interface AdminProductsProps {
@@ -43,6 +67,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     products,
     categories,
     saveProduct,
+    stageConfirmedCatalogForReview,
     deleteProduct,
     addCategory,
     updateCategoryDetails,
@@ -91,12 +116,26 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
   const [galleryImages, setGalleryImages] = useState<string[]>([]);
   const [uploadingGallery, setUploadingGallery] = useState(false);
 
+  const [brand, setBrand] = useState('');
+  const [subCategory, setSubCategory] = useState('');
+  const [seoTitle, setSeoTitle] = useState('');
+  const [seoDescription, setSeoDescription] = useState('');
+  const [imageAlt, setImageAlt] = useState('');
+  const [requireSizeSelection, setRequireSizeSelection] = useState(false);
+  const [catalogReviewStatus, setCatalogReviewStatus] = useState<'approved' | 'needs_review'>('approved');
+  const [missingInfoNotes, setMissingInfoNotes] = useState('');
+
   const [newCategoryName, setNewCategoryName] = useState('');
   const [newCategoryIcon, setNewCategoryIcon] = useState<ProductVisualKind>('personalcare');
   const [editingCatId, setEditingCatId] = useState<string | null>(null);
   const [editingCatName, setEditingCatName] = useState('');
   const [editingCatIcon, setEditingCatIcon] = useState<ProductVisualKind>('tissue');
   const [tableQuery, setTableQuery] = useState('');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'published' | 'needs_review'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [sortOption, setSortOption] = useState<AdminProductSortOption>('newest');
+  const [stagingBusy, setStagingBusy] = useState(false);
+  const [stagingFeedback, setStagingFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [busyDeleteId, setBusyDeleteId] = useState<string | null>(null);
   const [confirmDeleteCatId, setConfirmDeleteCatId] = useState<string | null>(null);
@@ -107,14 +146,47 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     [categories]
   );
 
-  const filteredProducts = useMemo(() => {
-    const q = tableQuery.trim().toLowerCase();
-    if (!q) return products;
-    return products.filter((p) => {
-      const cat = categories.find((c) => c.id === p.categoryId)?.name ?? '';
-      return `${p.name} ${cat} ${p.availability}`.toLowerCase().includes(q);
-    });
-  }, [products, categories, tableQuery]);
+  const missingStagedItems = useMemo(
+    () =>
+      getMissingStagedProducts(
+        STAGED_CATALOG_UPDATES,
+        products,
+        TEMPORARILY_SKIPPED_STAGED_IDS
+      ),
+    [products]
+  );
+
+  const publishedCount = useMemo(
+    () => products.filter((p) => isProductPublishedToStorefront(p)).length,
+    [products]
+  );
+
+  const needsReviewCount = useMemo(
+    () => products.filter((p) => p.catalogReviewStatus === 'needs_review').length,
+    [products]
+  );
+
+  const unlinkedCount = useMemo(
+    () => products.filter((p) => !categories.some((c) => c.id === p.categoryId)).length,
+    [products, categories]
+  );
+
+  const hasActiveAdminFilters =
+    tableQuery.trim().length > 0 ||
+    reviewFilter !== 'all' ||
+    categoryFilter !== 'all' ||
+    sortOption !== 'newest';
+
+  const filteredProducts = useMemo(
+    () =>
+      filterAndSortAdminProducts(products, categories, {
+        query: tableQuery,
+        reviewFilter,
+        categoryFilter,
+        sortOption,
+      }),
+    [products, categories, tableQuery, reviewFilter, categoryFilter, sortOption]
+  );
 
   const resetForm = () => {
     setEditingId(null);
@@ -144,6 +216,14 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setNewSizeLabel('');
     setNewSizeDelta('');
     setGalleryImages([]);
+    setBrand('');
+    setSubCategory('');
+    setSeoTitle('');
+    setSeoDescription('');
+    setImageAlt('');
+    setRequireSizeSelection(false);
+    setCatalogReviewStatus('approved');
+    setMissingInfoNotes('');
     onClearPrefillMissing?.();
   };
 
@@ -169,11 +249,24 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setColorOptions(prod.colorOptions ? [...prod.colorOptions] : []);
     setSizeOptions(prod.sizeOptions ? [...prod.sizeOptions] : []);
     setGalleryImages(prod.galleryImages ? [...prod.galleryImages] : []);
+    setBrand(prod.brand ?? '');
+    setSubCategory(prod.subCategory ?? '');
+    setSeoTitle(prod.seoTitle ?? '');
+    setSeoDescription(prod.seoDescription ?? '');
+    setImageAlt(prod.imageAlt ?? '');
+    setRequireSizeSelection(Boolean(prod.requireSizeSelection));
+    setCatalogReviewStatus(prod.catalogReviewStatus === 'needs_review' ? 'needs_review' : 'approved');
+    setMissingInfoNotes(prod.missingInfoNotes ?? '');
     setLinkedMissingId(null);
     setCompressionInfo(prod.originalImageUrl ? 'تم الاحتفاظ بنسخة أصلية مع النسخة المضغوطة' : null);
     setSaveFeedback(
       isValidCategoryId(prod.categoryId, categories)
-        ? null
+        ? prod.catalogReviewStatus === 'needs_review'
+          ? {
+              ok: true,
+              text: 'هذا المنتج داخل قائمة مراجعة الإدارة ومخفي حاليًا عن العملاء. أكمل البيانات وارفع الصورة الأصلية ثم غيّر الحالة إلى «معتمد» وفعّل «ظاهر للعملاء» عند الموافقة.',
+            }
+          : null
         : {
             ok: false,
             text: 'تنبيه: هذا المنتج مرتبط بقسم قديم أو محذوف. يرجى اختيار القسم الصحيح ثم الضغط على حفظ.',
@@ -223,6 +316,14 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     setNewSizeLabel('');
     setNewSizeDelta('');
     setGalleryImages([]);
+    setBrand('');
+    setSubCategory('');
+    setSeoTitle('');
+    setSeoDescription('');
+    setImageAlt('');
+    setRequireSizeSelection(false);
+    setCatalogReviewStatus('needs_review');
+    setMissingInfoNotes('طلب عميل قيد المراجعة: يرجى استكمال الصورة الأصلية والسعر والمخزون قبل النشر.');
     setSaveFeedback({
       ok: true,
       text: `تم تفريغ النموذج وتعبئة اسم المنتج من طلب العميل («${prefillMissingRequest.productName}»). لم يتم نشر المنتج تلقائيًا — اختر القسم وأكمل السعر الداخلي وجميع البيانات ثم فعّل «ظاهر للعملاء» عند الجاهزية واضغط إضافة.`,
@@ -288,6 +389,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
     const wasVisible = isVisible;
     const savedTitle = name.trim();
     const activeLinkedMissingId = linkedMissingId;
+    const effectivelyPublished = wasVisible && catalogReviewStatus !== 'needs_review';
 
     setSavingProduct(true);
     setSaveFeedback(null);
@@ -297,6 +399,14 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
         name: savedTitle,
         shortDescription: shortDescription.trim(),
         unitOrSize: unitOrSize.trim() || undefined,
+        brand: brand.trim() || undefined,
+        subCategory: subCategory.trim() || undefined,
+        seoTitle: seoTitle.trim() || undefined,
+        seoDescription: seoDescription.trim() || undefined,
+        imageAlt: imageAlt.trim() || undefined,
+        requireSizeSelection: requireSizeSelection ? true : undefined,
+        catalogReviewStatus,
+        missingInfoNotes: missingInfoNotes.trim() || undefined,
         details: details.trim() || undefined,
         colorOptions: colorOptions.length > 0 ? colorOptions : undefined,
         sizeOptions: sizeOptions.length > 0 ? sizeOptions : undefined,
@@ -309,7 +419,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
         isNew,
         isOffer,
         isFeaturedPick,
-        isVisible,
+        isVisible: effectivelyPublished,
         visualKind,
         imageUrl,
         originalImageUrl: keepOriginalImage ? originalImageUrl : undefined,
@@ -323,24 +433,67 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
       if (activeLinkedMissingId) {
         await updateMissingProductStatus(
           activeLinkedMissingId,
-          wasVisible ? 'تمت الإضافة للموقع' : 'قيد المراجعة',
-          wasVisible
+          effectivelyPublished ? 'تمت الإضافة للموقع' : 'قيد المراجعة',
+          effectivelyPublished
             ? `تمت إضافة المنتج «${savedTitle}» ونشره رسميًا على متجر طابا.`
             : `تم حفظ المنتج «${savedTitle}» كمسودة مخفية عن العملاء — بانتظار المراجعة والنشر اليدوي.`
         );
       }
 
+      const missingImageWarning = effectivelyPublished && !imageUrl;
       resetForm();
       setSaveFeedback({
         ok: true,
-        text: wasEditing
-          ? `تم تحديث المنتج «${savedTitle}» ومزامنة الصورة والبيانات بنجاح.`
-          : wasVisible
+        text: missingImageWarning
+          ? `تم حفظ المنتج «${savedTitle}» ونشره للعملاء، مع تنبيه: لا توجد صورة أصلية مرفوعة بعد.`
+          : wasEditing
+          ? effectivelyPublished
+            ? `تم تحديث المنتج «${savedTitle}» ومزامنة البيانات بنجاح.`
+            : `تم حفظ «${savedTitle}» داخل قائمة مراجعة الإدارة (مخفي عن العملاء حتى الاعتماد).`
+          : effectivelyPublished
           ? `تمت إضافة المنتج «${savedTitle}» ونشره للعملاء بنجاح.`
-          : `تم حفظ المنتج «${savedTitle}» كمسودة مخفية عن العملاء (يمكنك إظهاره عند المراجعة).`,
+          : `تم حفظ المنتج «${savedTitle}» كمسودة مخفية للمراجعة (لن يظهر للعملاء).`,
       });
     } finally {
       setSavingProduct(false);
+    }
+  };
+
+  const handleStageConfirmedCatalog = async () => {
+    if (stagingBusy) return;
+    setStagingBusy(true);
+    setStagingFeedback(null);
+    try {
+      const res = await stageConfirmedCatalogForReview();
+      if (!res.ok) {
+        setStagingFeedback({
+          ok: false,
+          text: res.error ?? 'تعذر تجهيز قائمة مراجعة المنتجات المؤكدة.',
+        });
+        return;
+      }
+      const added = res.addedCount ?? 0;
+      const skipped = res.skippedCount ?? 0;
+      const missingCats = res.missingCategoryCount ?? 0;
+      const deferred = res.temporarilyDeferredCount ?? TEMPORARILY_SKIPPED_STAGED_IDS.size;
+      setReviewFilter('needs_review');
+      setStagingFeedback({
+        ok: true,
+        text:
+          added > 0
+            ? `تم تجهيز ${added} صنفًا داخل قائمة مراجعة الإدارة (مخفية تمامًا عن العملاء) · تم تخطي ${skipped} صنفًا موجودًا مسبقًا${
+                deferred > 0 ? ` · مؤجل مؤقتًا ${deferred} (أوكسي أوتوماتيك للمراجعة)` : ''
+              }${
+                missingCats > 0 ? ` · ${missingCats} صنفًا ينتظر وجود قسم مطابق.` : '.'
+              }`
+            : `القائمة جاهزة بالكامل ولا توجد أصناف ناقصة للتجهيز (تم تخطي ${skipped} صنفًا موجودًا مسبقًا${
+                deferred > 0 ? ` · مؤجل مؤقتًا ${deferred}` : ''
+              }${
+                missingCats > 0 ? ` · ${missingCats} صنفًا ينتظر وجود قسم مطابق` : ''
+              }).`,
+      });
+    } finally {
+      setStagingBusy(false);
     }
   };
 
@@ -627,6 +780,33 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
           </div>
         </div>
 
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              الماركة / الشركة (اختياري)
+            </label>
+            <input
+              type="text"
+              value={brand}
+              onChange={(e) => setBrand(e.target.value)}
+              placeholder="مثال: برسيل، أريال، زينة، بابيا..."
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-bold text-slate-700 mb-1">
+              التصنيف الفرعي (اختياري)
+            </label>
+            <input
+              type="text"
+              value={subCategory}
+              onChange={(e) => setSubCategory(e.target.value)}
+              placeholder="مثال: المنظفات والمساحيق / الشنط والأكياس"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
+            />
+          </div>
+        </div>
+
         <div>
           <label className="block text-xs font-bold text-slate-700 mb-1">
             التفاصيل والمواصفات الكاملة للمنتج (تظهر في صفحة المنتج)
@@ -638,6 +818,66 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
             placeholder="تفاصيل الخامة، الاستخدامات، محتويات العبوة، أو أي ملاحظات تهم المشتري..."
             className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
           />
+        </div>
+
+        {/* SEO & Admin Review Fields */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-slate-800">
+              بيانات البحث (SEO) وحالة مراجعة الكتالوج
+            </span>
+            <select
+              value={catalogReviewStatus}
+              onChange={(e) =>
+                setCatalogReviewStatus(e.target.value as 'approved' | 'needs_review')
+              }
+              className={`rounded-lg border px-2.5 py-1 text-xs font-bold ${
+                catalogReviewStatus === 'needs_review'
+                  ? 'border-amber-300 bg-amber-50 text-amber-900'
+                  : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+              }`}
+            >
+              <option value="approved">معتمد (جاهز للنشر إذا فُعّل الظهور)</option>
+              <option value="needs_review">بانتظار مراجعة الإدارة (مخفي تلقائيًا عن العملاء)</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <input
+              type="text"
+              value={seoTitle}
+              onChange={(e) => setSeoTitle(e.target.value)}
+              placeholder="عنوان SEO (مثال: اسم المنتج | معرض طابا)"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#1D4ED8] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={seoDescription}
+              onChange={(e) => setSeoDescription(e.target.value)}
+              placeholder="وصف SEO لمحركات البحث"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#1D4ED8] focus:outline-none"
+            />
+            <input
+              type="text"
+              value={imageAlt}
+              onChange={(e) => setImageAlt(e.target.value)}
+              placeholder="النص البديل للصورة (Alt)"
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs focus:border-[#1D4ED8] focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-bold text-amber-900 mb-1">
+              ملاحظات النواقص قبل النشر (تظهر للإدارة فقط ولا تظهر للعملاء)
+            </label>
+            <textarea
+              rows={2}
+              value={missingInfoNotes}
+              onChange={(e) => setMissingInfoNotes(e.target.value)}
+              placeholder="مثال: مطلوب صورة أصلية للعبوة الموجودة بالمعرض، أو تأكيد الأحجام الفعلية..."
+              className="w-full rounded-lg border border-amber-200 bg-amber-50/40 px-3 py-1.5 text-xs text-slate-800 focus:border-amber-400 focus:outline-none"
+            />
+          </div>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -860,10 +1100,34 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
 
             {/* Size / Volume Options */}
             <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
-                <Ruler className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                <span>المقاسات / الأحجام وفرق السعر ({sizeOptions.length})</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800">
+                <div className="flex items-center gap-1.5">
+                  <Ruler className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                  <span>المقاسات / الأحجام وفرق السعر ({sizeOptions.length})</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSizeOptions(STANDARD_BAG_SIZE_OPTIONS.map((opt) => ({ ...opt })));
+                    setRequireSizeSelection(true);
+                  }}
+                  className={`px-2 py-1 rounded-md border text-[10px] font-bold cursor-pointer transition-colors ${
+                    isBagOrSackCandidate({ name, subCategory, shortDescription })
+                      ? 'border-blue-300 bg-blue-50 text-[#1D4ED8] hover:bg-blue-100'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-[#1D4ED8]'
+                  }`}
+                >
+                  تطبيق مقاسات الشنط والأكياس (صغير / وسط / كبير)
+                </button>
               </div>
+              <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={requireSizeSelection}
+                  onChange={(e) => setRequireSizeSelection(e.target.checked)}
+                />
+                <span>إلزام العميل باختيار المقاس قبل الإضافة للسلة</span>
+              </label>
               <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
                 <input
                   type="text"
@@ -1012,12 +1276,25 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
           <label className="inline-flex items-center gap-2 cursor-pointer">
             <input
               type="checkbox"
-              checked={isVisible}
+              checked={isVisible && catalogReviewStatus !== 'needs_review'}
+              disabled={catalogReviewStatus === 'needs_review'}
               onChange={(e) => setIsVisible(e.target.checked)}
             />
-            <span>ظاهر للعملاء</span>
+            <span>
+              ظاهر للعملاء
+              {catalogReviewStatus === 'needs_review' ? ' (مقفول حتى تغيير المراجعة إلى معتمد)' : ''}
+            </span>
           </label>
         </div>
+
+        {isVisible && catalogReviewStatus === 'approved' && !imageUrl && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
+            <span>
+              تنبيه: لا توجد صورة أصلية مرفوعة لهذا المنتج. يُنصح برفع صورة العبوة الحقيقية من المعرض قبل نشره للعملاء.
+            </span>
+          </div>
+        )}
 
         {saveFeedback && (
           <div
@@ -1046,22 +1323,158 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
         </button>
       </form>
 
+      {/* Safe Confirmed Catalog Review Staging Bar */}
+      <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-amber-950">
+              <ClipboardList className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                قائمة المنتجات المؤكدة للمراجعة ({STAGED_CATALOG_UPDATES.length} صنفًا في 13 قسمًا)
+              </span>
+            </div>
+            <p className="text-[11px] sm:text-xs text-amber-900/80">
+              تُضاف الأصناف غير الموجودة فقط كمسودات مخفية داخل قائمة مراجعة الإدارة (بدون صور وهمية أو أحجام أو أسعار مختلقة) مع مطابقة تلقائية لأسماء الأقسام الحالية.
+              المتبقي غير المُجهَّز حاليًا: <strong className="tabular-nums">{missingStagedItems.length}</strong> صنفًا
+              {TEMPORARILY_SKIPPED_STAGED_IDS.size > 0 && (
+                <span> · مؤجل مؤقتًا: <strong className="tabular-nums">{TEMPORARILY_SKIPPED_STAGED_IDS.size}</strong> (أوكسي أوتوماتيك)</span>
+              )}
+              .
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={stagingBusy || categories.length === 0}
+            onClick={() => void handleStageConfirmedCatalog()}
+            className="px-4 py-2 rounded-lg bg-amber-700 hover:bg-amber-800 disabled:opacity-60 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+          >
+            {stagingBusy
+              ? 'جاري تجهيز القائمة...'
+              : missingStagedItems.length > 0
+              ? `تجهيز ${missingStagedItems.length} صنفًا للمراجعة (بدون تكرار)`
+              : 'تم تجهيز جميع الأصناف المؤكدة'}
+          </button>
+        </div>
+        {stagingFeedback && (
+          <div
+            role="status"
+            className={`rounded-lg border px-3 py-2 text-xs font-semibold ${
+              stagingFeedback.ok
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-red-50 border-red-200 text-[#DC2626]'
+            }`}
+          >
+            {stagingFeedback.text}
+          </div>
+        )}
+      </div>
+
       {/* Products Table */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-        <div className="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-sm font-bold text-slate-900">
-            قائمة المنتجات ({filteredProducts.length})
+        <div className="p-4 border-b border-slate-100 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-sm font-bold text-slate-900">
+              قائمة المنتجات ({filteredProducts.length})
+            </div>
+            <div className="relative w-full sm:w-72">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={tableQuery}
+                onChange={(e) => setTableQuery(e.target.value)}
+                placeholder="بحث بالاسم أو الماركة أو القسم..."
+                className="w-full rounded-lg border border-slate-200 pr-9 pl-3 py-1.5 text-xs"
+              />
+            </div>
           </div>
-          <div className="relative w-full sm:w-72">
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="search"
-              value={tableQuery}
-              onChange={(e) => setTableQuery(e.target.value)}
-              placeholder="بحث في المنتجات..."
-              className="w-full rounded-lg border border-slate-200 pr-9 pl-3 py-1.5 text-xs"
-            />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs font-bold">
+              <button
+                type="button"
+                onClick={() => setReviewFilter('all')}
+                className={`px-3 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+                  reviewFilter === 'all'
+                    ? 'bg-slate-900 border-slate-900 text-white'
+                    : 'bg-slate-50 border-slate-200 text-slate-700 hover:border-slate-400'
+                }`}
+              >
+                الكل ({products.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setReviewFilter('published')}
+                className={`px-3 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+                  reviewFilter === 'published'
+                    ? 'bg-emerald-700 border-emerald-700 text-white'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-800 hover:border-emerald-400'
+                }`}
+              >
+                منشور للعملاء ({publishedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setReviewFilter('needs_review')}
+                className={`px-3 py-1.5 rounded-lg border cursor-pointer transition-colors ${
+                  reviewFilter === 'needs_review'
+                    ? 'bg-amber-700 border-amber-700 text-white'
+                    : 'bg-amber-50 border-amber-200 text-amber-900 hover:border-amber-400'
+                }`}
+              >
+                قائمة مراجعة الإدارة ({needsReviewCount})
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <select
+                aria-label="تصفية حسب القسم"
+                value={categoryFilter}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-[#1D4ED8] focus:outline-none"
+              >
+                <option value="all">كل الأقسام ({products.length})</option>
+                {sortedCategories.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {cat.name} ({countProductsInCategory(cat.id, products)})
+                  </option>
+                ))}
+                {unlinkedCount > 0 && (
+                  <option value="__unlinked__">بدون قسم مرتبط ({unlinkedCount})</option>
+                )}
+              </select>
+
+              <select
+                aria-label="ترتيب المنتجات داخل لوحة الإدارة"
+                value={sortOption}
+                onChange={(e) => setSortOption(e.target.value as AdminProductSortOption)}
+                className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-[#1D4ED8] focus:outline-none"
+              >
+                <option value="newest">تاريخ الإضافة: الأحدث للأقدم</option>
+                <option value="oldest">تاريخ الإضافة: الأقدم للأحدث</option>
+                <option value="name_asc">أبجديًا: من أ إلى ي</option>
+                <option value="name_desc">أبجديًا: من ي إلى أ</option>
+              </select>
+
+              {hasActiveAdminFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTableQuery('');
+                    setReviewFilter('all');
+                    setCategoryFilter('all');
+                    setSortOption('newest');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 font-bold cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>إعادة ضبط</span>
+                </button>
+              )}
+            </div>
           </div>
+          <p className="text-[11px] text-slate-400">
+            ملاحظة: تغيير الترتيب والتصفية هنا داخل لوحة الإدارة فقط ولا يؤثر على ترتيب المنتجات الظاهر للعملاء.
+          </p>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs sm:text-sm text-right">
@@ -1078,10 +1491,37 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
             <tbody className="divide-y divide-slate-100">
               {filteredProducts.map((prod) => (
                 <tr key={prod.id} className="hover:bg-slate-50">
-                  <td className="p-3 font-semibold text-slate-900">
-                    {prod.name}
-                    {!prod.isVisible && (
-                      <span className="mr-2 text-[11px] text-slate-400">(مخفي)</span>
+                  <td className="p-3 font-semibold text-slate-900 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>{prod.name}</span>
+                      {prod.catalogReviewStatus === 'needs_review' && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                          بانتظار المراجعة
+                        </span>
+                      )}
+                      {!prod.imageUrl && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[#DC2626] text-[10px] font-bold">
+                          ينقص صورة
+                        </span>
+                      )}
+                      {prod.requireSizeSelection && (
+                        <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-[#1D4ED8] text-[10px] font-bold">
+                          مقاسات إلزامية
+                        </span>
+                      )}
+                      {!prod.isVisible && prod.catalogReviewStatus !== 'needs_review' && (
+                        <span className="text-[11px] text-slate-400">(مخفي)</span>
+                      )}
+                    </div>
+                    {(prod.brand || prod.subCategory) && (
+                      <div className="text-[11px] font-normal text-slate-500">
+                        {[prod.subCategory, prod.brand].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                    {prod.catalogReviewStatus === 'needs_review' && prod.missingInfoNotes && (
+                      <div className="text-[11px] font-normal text-amber-800 line-clamp-1">
+                        {prod.missingInfoNotes}
+                      </div>
                     )}
                   </td>
                   <td className="p-3 text-slate-600">

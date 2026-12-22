@@ -39,7 +39,23 @@
         ]
       },
       {
-        "source": "/@(index.html|robots.txt|sitemap.xml)",
+        "source": "/",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+          { "key": "Pragma", "value": "no-cache" },
+          { "key": "Expires", "value": "0" }
+        ]
+      },
+      {
+        "source": "**/*.html",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" },
+          { "key": "Pragma", "value": "no-cache" },
+          { "key": "Expires", "value": "0" }
+        ]
+      },
+      {
+        "source": "/@(robots.txt|sitemap.xml)",
         "headers": [
           { "key": "Cache-Control", "value": "no-cache" }
         ]

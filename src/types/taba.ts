@@ -81,6 +81,14 @@ export interface Product {
   isVisible: boolean;
   visualKind: ProductVisualKind;
   unitOrSize?: string;
+  brand?: string;
+  subCategory?: string;
+  seoTitle?: string;
+  seoDescription?: string;
+  imageAlt?: string;
+  requireSizeSelection?: boolean;
+  catalogReviewStatus?: 'approved' | 'needs_review';
+  missingInfoNotes?: string;
   details?: string;
   colorOptions?: ProductColorOption[];
   sizeOptions?: ProductSizeOption[];
@@ -141,6 +149,7 @@ export interface OrderItem {
   productId: string;
   productName: string;
   quantity: number;
+  selectedSize?: string;
   internalUnitPrice: number; // Visible only inside /admin unless store pricing enabled
   substitute?: SubstituteProposal;
 }

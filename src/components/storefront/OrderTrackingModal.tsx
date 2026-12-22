@@ -19,6 +19,7 @@ import { OrderStatus } from '../../types/taba';
 import { buildOrderTotalInquiryWhatsAppUrl } from '../../utils/whatsapp';
 import { normalizePhoneDigits } from '../../utils/phone';
 import { loadSavedCustomerProfile } from '../../utils/customerProfile';
+import { getOrderItemKey } from '../../utils/productVariants';
 
 interface OrderTrackingModalProps {
   isOpen: boolean;
@@ -76,7 +77,9 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
   const [editAddress, setEditAddress] = useState('');
   const [editLandmark, setEditLandmark] = useState('');
   const [editNotes, setEditNotes] = useState('');
-  const [editItems, setEditItems] = useState<Array<{ productId: string; productName: string; quantity: number }>>([]);
+  const [editItems, setEditItems] = useState<
+    Array<{ productId: string; productName: string; quantity: number; selectedSize?: string }>
+  >([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
   useEffect(() => {
@@ -140,6 +143,7 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
         productId: it.productId,
         productName: it.productName,
         quantity: it.quantity,
+        selectedSize: it.selectedSize,
       }))
     );
     setShowEditForm(true);
@@ -173,7 +177,11 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
         detailedAddress: editAddress,
         landmark: editLandmark,
         notes: editNotes,
-        items: editItems.map((i) => ({ productId: i.productId, quantity: i.quantity })),
+        items: editItems.map((i) => ({
+          productId: i.productId,
+          quantity: i.quantity,
+          ...(i.selectedSize ? { selectedSize: i.selectedSize } : {}),
+        })),
       },
       trackingSecretInput.trim() || undefined
     );
@@ -437,45 +445,56 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                       {/* Items + Substitute Proposal */}
                       <div className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#16203a] p-5 space-y-3">
                         <h3 className="text-sm font-bold text-slate-900 dark:text-white">منتجات الطلب</h3>
-                        {matchedOrder.items.map((item) => (
-                          <div
-                            key={item.productId}
-                            className="border-b border-slate-100 dark:border-[#29365a] pb-3 last:border-none last:pb-0 space-y-2"
-                          >
-                            <div className="flex items-center justify-between text-sm">
-                              <span className="font-medium text-slate-800 dark:text-slate-100">{item.productName}</span>
-                              <span className="tabular-nums text-slate-600 dark:text-slate-300 font-semibold">
-                                الكمية: {item.quantity}
-                              </span>
-                            </div>
-
-                            {item.substitute && (
-                              <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2">
-                                <div className="text-xs font-bold text-amber-900 dark:text-amber-200">
-                                  مقترح منتج بديل: {item.substitute.productName}
+                        {matchedOrder.items.map((item, idx) => {
+                          const itemTargetKey = getOrderItemKey(item, idx);
+                          return (
+                            <div
+                              key={itemTargetKey}
+                              className="border-b border-slate-100 dark:border-[#29365a] pb-3 last:border-none last:pb-0 space-y-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                  <span className="font-medium text-slate-800 dark:text-slate-100">
+                                    {item.productName}
+                                  </span>
+                                  {item.selectedSize && (
+                                    <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-[11px] font-bold text-[#1554b9] dark:text-blue-300">
+                                      المقاس: {item.selectedSize}
+                                    </span>
+                                  )}
                                 </div>
-                                <p className="text-xs text-amber-800 dark:text-amber-300">{item.substitute.note}</p>
-                                {item.substitute.status === 'pending' ? (
-                                  <div className="flex items-center gap-2 pt-1">
-                                    <button
-                                      type="button"
-                                      disabled={isSavingAction}
-                                      onClick={() => void handleSubstituteDecision(item.productId, 'accepted')}
-                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-60"
-                                    >
-                                      <Check className="w-3.5 h-3.5" />
-                                      <span>موافقة على البديل</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isSavingAction}
-                                      onClick={() => void handleSubstituteDecision(item.productId, 'rejected')}
-                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-white dark:bg-[#0d1424] border border-red-300 dark:border-red-900 text-[#DC2626] dark:text-rose-300 text-xs font-semibold hover:bg-red-50 cursor-pointer disabled:opacity-60"
-                                    >
-                                      <XCircle className="w-3.5 h-3.5" />
-                                      <span>رفض البديل</span>
-                                    </button>
+                                <span className="tabular-nums text-slate-600 dark:text-slate-300 font-semibold shrink-0">
+                                  الكمية: {item.quantity}
+                                </span>
+                              </div>
+
+                              {item.substitute && (
+                                <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2">
+                                  <div className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                                    مقترح منتج بديل: {item.substitute.productName}
                                   </div>
+                                  <p className="text-xs text-amber-800 dark:text-amber-300">{item.substitute.note}</p>
+                                  {item.substitute.status === 'pending' ? (
+                                    <div className="flex items-center gap-2 pt-1">
+                                      <button
+                                        type="button"
+                                        disabled={isSavingAction}
+                                        onClick={() => void handleSubstituteDecision(itemTargetKey, 'accepted')}
+                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-700 text-white text-xs font-semibold hover:bg-emerald-800 cursor-pointer disabled:opacity-60"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                        <span>موافقة على البديل</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isSavingAction}
+                                        onClick={() => void handleSubstituteDecision(itemTargetKey, 'rejected')}
+                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-white dark:bg-[#0d1424] border border-red-300 dark:border-red-900 text-[#DC2626] dark:text-rose-300 text-xs font-semibold hover:bg-red-50 cursor-pointer disabled:opacity-60"
+                                      >
+                                        <XCircle className="w-3.5 h-3.5" />
+                                        <span>رفض البديل</span>
+                                      </button>
+                                    </div>
                                 ) : (
                                   <div className="text-xs font-bold text-slate-800 dark:text-slate-200">
                                     قرارك المسجل:{' '}
@@ -487,7 +506,8 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                               </div>
                             )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
 
                       {/* Actions */}
@@ -589,21 +609,28 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                           </div>
 
                           <div className="space-y-2">
-                            {editItems.map((it) => (
+                            {editItems.map((it, idx) => (
                               <div
-                                key={it.productId}
+                                key={getOrderItemKey(it, idx)}
                                 className="flex items-center justify-between gap-2 rounded-lg bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-[#29365a] p-2.5 text-xs"
                               >
-                                <span className="font-semibold text-slate-800 dark:text-slate-200 flex-1">
-                                  {it.productName}
-                                </span>
+                                <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
+                                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                                    {it.productName}
+                                  </span>
+                                  {it.selectedSize && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-[10px] font-bold text-[#1554b9] dark:text-blue-300">
+                                      المقاس: {it.selectedSize}
+                                    </span>
+                                  )}
+                                </div>
                                 <div className="flex items-center gap-1.5">
                                   <button
                                     type="button"
                                     onClick={() =>
                                       setEditItems((prev) =>
-                                        prev.map((x) =>
-                                          x.productId === it.productId
+                                        prev.map((x, i) =>
+                                          i === idx
                                             ? { ...x, quantity: Math.max(1, x.quantity - 1) }
                                             : x
                                         )
@@ -620,8 +647,8 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                                     type="button"
                                     onClick={() =>
                                       setEditItems((prev) =>
-                                        prev.map((x) =>
-                                          x.productId === it.productId
+                                        prev.map((x, i) =>
+                                          i === idx
                                             ? { ...x, quantity: x.quantity + 1 }
                                             : x
                                         )
@@ -636,7 +663,7 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                                       type="button"
                                       onClick={() =>
                                         setEditItems((prev) =>
-                                          prev.filter((x) => x.productId !== it.productId)
+                                          prev.filter((_, i) => i !== idx)
                                         )
                                       }
                                       className="p-1.5 text-slate-400 hover:text-[#DC2626] cursor-pointer"

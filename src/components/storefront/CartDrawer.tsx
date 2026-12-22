@@ -31,6 +31,7 @@ import { BrandLogo } from '../BrandLogo';
 import { ProductVisual } from '../ProductVisual';
 import { formatTrackingSecret } from '../../utils/crypto';
 import { normalizePhoneDigits } from '../../utils/phone';
+import { getOrderItemKey } from '../../utils/productVariants';
 import {
   appendOutOfStockPreferenceNote,
   OUT_OF_STOCK_OPTIONS,
@@ -279,6 +280,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   const selectedZone = zones.find((z) => z.id === zoneId) ?? activeZones[0];
   const totalItems = cart.reduce((sum, entry) => sum + entry.quantity, 0);
+  const missingCartEntries = cart.filter(
+    (entry) => !products.some((p) => p.id === entry.productId)
+  );
   const itemsSubtotal = cart.reduce((sum, entry) => {
     const prod = products.find((p) => p.id === entry.productId);
     if (!prod) return sum;
@@ -629,12 +633,19 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 <div className="border-t border-slate-100 dark:border-[#29365a] pt-3">
                   <div className="text-xs font-bold text-slate-700 dark:text-slate-300 mb-2">المنتجات المطلوبة</div>
                   <ul className="space-y-2 text-sm">
-                    {completedOrder.items.map((item) => (
+                    {completedOrder.items.map((item, idx) => (
                       <li
-                        key={item.productId}
+                        key={getOrderItemKey(item, idx)}
                         className="flex items-center justify-between gap-4 border-b border-slate-100 dark:border-[#29365a] pb-2 last:border-none"
                       >
-                        <span className="text-slate-800 dark:text-slate-200">{item.productName}</span>
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="text-slate-800 dark:text-slate-200">{item.productName}</span>
+                          {item.selectedSize && (
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-[11px] font-bold text-[#1554b9] dark:text-blue-300">
+                              المقاس: {item.selectedSize}
+                            </span>
+                          )}
+                        </div>
                         <span className="font-bold tabular-nums text-slate-900 dark:text-white shrink-0">
                           الكمية: {item.quantity}
                         </span>
@@ -718,8 +729,31 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               )}
 
               {/* Cart Items List */}
+              {missingCartEntries.length > 0 && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span className="font-semibold">
+                    تنبيه: يوجد {missingCartEntries.length} صنف لم يعد متاحًا في الكتالوج الحالي. أزله لتأكيد باقي الطلب بدون أخطاء.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      missingCartEntries.forEach((m) =>
+                        removeFromCart(m.productId, m.selectedColor, m.selectedSize)
+                      )
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-amber-700 hover:bg-amber-800 text-white font-bold cursor-pointer whitespace-nowrap"
+                  >
+                    إزالة الأصناف غير المتاحة
+                  </button>
+                </div>
+              )}
               <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
-                <span className="font-bold text-slate-800 dark:text-white">الأصناف المختارة ({totalItems} قطعة)</span>
+                <span className="font-bold text-slate-800 dark:text-white">
+                  الأصناف المختارة ({cart.length} {cart.length === 1 ? 'صنف' : 'أصناف'} · {totalItems} قطعة)
+                </span>
                 <button
                   type="button"
                   onClick={clearCart}
@@ -750,8 +784,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <div className="flex-1 min-w-0">
                         <div className="text-sm font-bold text-slate-900 dark:text-white truncate">{prod.name}</div>
                         {(entry.selectedColor || entry.selectedSize) && (
-                          <div className="text-[11px] font-semibold text-[#1554b9] dark:text-blue-400 mt-0.5 truncate">
-                            {[entry.selectedColor, entry.selectedSize].filter(Boolean).join(' · ')}
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                            {entry.selectedSize && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900/60 text-[11px] font-extrabold text-[#1554b9] dark:text-blue-300">
+                                المقاس: {entry.selectedSize}
+                              </span>
+                            )}
+                            {entry.selectedColor && (
+                              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                                اللون: {entry.selectedColor}
+                              </span>
+                            )}
                           </div>
                         )}
                         <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex items-center gap-2">

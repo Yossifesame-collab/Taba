@@ -97,6 +97,8 @@ export const AdminStaffAudit: React.FC = () => {
     removeOwnOwnerAccount,
     deleteStaffAccount,
     updateOwnProfile,
+    hasMoreAuditLog,
+    loadMoreAuditLog,
   } = useTaba();
 
   const isOwner = currentStaff?.role === 'owner';
@@ -1193,6 +1195,15 @@ export const AdminStaffAudit: React.FC = () => {
               </div>
             ))}
           </div>
+          {hasMoreAuditLog && (
+            <button
+              type="button"
+              onClick={loadMoreAuditLog}
+              className="w-full py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-[#1D4ED8] cursor-pointer"
+            >
+              تحميل المزيد من السجل (عرض {auditLog.length}+)
+            </button>
+          )}
         </div>
       )}
     </div>

@@ -3,6 +3,11 @@ import { BellRing, Check, Eye, Heart, Share2, ShoppingBag } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
+import {
+  formatProductSizeSummary,
+  getSizeSelectorLabel,
+  requiresExplicitSizeSelection,
+} from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 
 interface ProductCardProps {
@@ -27,6 +32,9 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
     categories.find((c) => c.id === product.categoryId)?.name ?? 'قسم عام';
   const isFav = favorites.includes(product.id);
   const isUnavailable = product.availability === 'غير متوفر';
+  const needsSizeChoice = requiresExplicitSizeSelection(product);
+  const sizeSummary = formatProductSizeSummary(product);
+  const sizeKindLabel = getSizeSelectorLabel(product);
 
   const isOfferActive =
     product.isOffer &&
@@ -54,7 +62,7 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
 
   const handleQuickAdd = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (isUnavailable) {
+    if (isUnavailable || needsSizeChoice) {
       onOpenDetail(product);
       return;
     }
@@ -82,7 +90,7 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
           <ProductVisual
             visualKind={product.visualKind}
             imageUrl={product.imageUrl}
-            alt={product.name}
+            alt={product.imageAlt || product.name}
             fit="contain"
             className="transition-transform duration-300 group-hover:scale-[1.03]"
           />
@@ -138,19 +146,31 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
             <span>{categoryName}</span>
             <span aria-hidden="true">·</span>
             <span className={`font-semibold ${availabilityColor}`}>{product.availability}</span>
-            {product.unitOrSize && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="font-medium text-slate-600 dark:text-slate-300">
-                  {product.unitOrSize}
-                </span>
-              </>
-            )}
           </div>
 
           <h4 className="mt-1.5 text-[15px] sm:text-base font-bold text-[#17243e] dark:text-[#eaf0fd] leading-snug line-clamp-2">
             {product.name}
           </h4>
+
+          {(sizeSummary.primaryUnit || sizeSummary.optionLabels.length > 0) && (
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              {sizeSummary.primaryUnit && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200/80 dark:border-blue-900/60 text-[11px] font-bold text-[#1554b9] dark:text-blue-300">
+                  {sizeSummary.primaryUnit}
+                </span>
+              )}
+              {sizeSummary.hasMultipleOptions ? (
+                <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 line-clamp-1">
+                  المتاح: {sizeSummary.optionLabels.join(' · ')}
+                </span>
+              ) : !sizeSummary.primaryUnit && sizeSummary.optionLabels.length === 1 ? (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200/80 dark:border-blue-900/60 text-[11px] font-bold text-[#1554b9] dark:text-blue-300">
+                  {sizeSummary.optionLabels[0]}
+                </span>
+              ) : null}
+            </div>
+          )}
+
           <p className="mt-1 text-xs sm:text-[13px] text-[#69758d] dark:text-[#9aa8c7] leading-relaxed line-clamp-2">
             {product.shortDescription}
           </p>
@@ -186,6 +206,11 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
             <>
               <BellRing className="w-4 h-4" />
               <span>بدائل وتنبيه التوفر</span>
+            </>
+          ) : needsSizeChoice ? (
+            <>
+              <ShoppingBag className="w-4 h-4" />
+              <span>اختر {sizeKindLabel}</span>
             </>
           ) : (
             <>

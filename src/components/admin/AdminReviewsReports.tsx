@@ -78,7 +78,15 @@ export const AdminReviews: React.FC = () => {
 };
 
 export const AdminReports: React.FC = () => {
-  const { orders, products, staffUsers, auditLog, priceStockLogs } = useTaba();
+  const {
+    orders,
+    products,
+    staffUsers,
+    auditLog,
+    priceStockLogs,
+    hasMorePriceStockLogs,
+    loadMorePriceStockLogs,
+  } = useTaba();
   const [period, setPeriod] = useState<'all' | 'daily' | 'monthly'>('all');
 
   const filteredOrders = useMemo(() => {
@@ -358,7 +366,7 @@ export const AdminReports: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {priceStockLogs.slice(0, 40).map((log) => (
+                {priceStockLogs.map((log) => (
                   <tr key={log.id}>
                     <td className="p-2.5 font-semibold text-slate-900">{log.productName}</td>
                     <td className="p-2.5 text-slate-700 tabular-nums">
@@ -395,6 +403,15 @@ export const AdminReports: React.FC = () => {
               </tbody>
             </table>
           </div>
+        )}
+        {hasMorePriceStockLogs && (
+          <button
+            type="button"
+            onClick={loadMorePriceStockLogs}
+            className="w-full py-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-[#1D4ED8] cursor-pointer"
+          >
+            تحميل المزيد من سجل الأسعار والمخزون (عرض {priceStockLogs.length}+)
+          </button>
         )}
       </div>
 

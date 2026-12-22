@@ -82,6 +82,7 @@ export const AdminDashboard: React.FC = () => {
     markAllNotificationsRead,
     logoutStaff,
     setCurrentView,
+    setActiveAdminSection,
     resetDemoWorkspace,
   } = useTaba();
   const [activeSection, setActiveSection] = useState<string>('overview');
@@ -199,12 +200,16 @@ export const AdminDashboard: React.FC = () => {
     ].filter((item) => item.allowed);
   }, [currentStaff, unreadNotificationsCount, openReturnsCount, missingAndFeedbackBadge]);
 
+  const currentTabValid = navItems.some((item) => item.id === activeSection);
+  const resolvedSection = currentTabValid ? activeSection : 'overview';
+
+  useEffect(() => {
+    setActiveAdminSection(resolvedSection);
+  }, [resolvedSection, setActiveAdminSection]);
+
   if (!currentStaff) {
     return <AdminLogin />;
   }
-
-  const currentTabValid = navItems.some((item) => item.id === activeSection);
-  const resolvedSection = currentTabValid ? activeSection : 'overview';
 
   const latestPopoverItems = [...notifications]
     .sort(

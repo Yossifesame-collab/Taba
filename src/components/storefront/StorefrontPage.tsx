@@ -25,6 +25,7 @@ import {
   Truck,
   Utensils,
   Video,
+  WifiOff,
   Wrench,
   X,
 } from 'lucide-react';
@@ -39,6 +40,7 @@ import {
   ProductVisualKind,
 } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
+import { isProductPublishedToStorefront } from '../../utils/productVariants';
 import { getSmartAlternatives, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
 import { BannerCarousel } from './BannerCarousel';
@@ -88,6 +90,9 @@ export const StorefrontPage: React.FC = () => {
     setCurrentView,
     orderStatusAlerts,
     dismissOrderStatusAlert,
+    isOffline,
+    isUsingCachedData,
+    refreshStorefrontCatalog,
   } = useTaba();
   const resolvedTheme = resolveSiteTheme(settings.theme);
 
@@ -204,7 +209,7 @@ export const StorefrontPage: React.FC = () => {
       const hash = window.location.hash;
       if (hash.startsWith('#product-')) {
         const prodId = hash.slice('#product-'.length);
-        const match = products.find((p) => p.id === prodId && p.isVisible);
+        const match = products.find((p) => p.id === prodId && isProductPublishedToStorefront(p));
         if (match) {
           setActiveFullProduct(match);
         }
@@ -215,7 +220,10 @@ export const StorefrontPage: React.FC = () => {
     return () => window.removeEventListener('hashchange', openProductFromHash);
   }, [products]);
 
-  const visibleProducts = useMemo(() => products.filter((p) => p.isVisible), [products]);
+  const visibleProducts = useMemo(
+    () => products.filter((p) => isProductPublishedToStorefront(p)),
+    [products]
+  );
 
   const isFilteredView =
     searchQuery.trim().length > 0 ||
@@ -592,6 +600,37 @@ export const StorefrontPage: React.FC = () => {
       />
 
       <main className="flex-1">
+        <AnimatePresence>
+          {(isOffline || isUsingCachedData) && (
+            <motion.div
+              initial={{ opacity: 0, y: -8 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              className="mx-auto max-w-[1240px] px-3 sm:px-5 pt-3"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300/80 dark:border-amber-700/60 text-amber-950 dark:text-amber-100 px-4 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-xs sm:text-sm font-bold">
+                  <WifiOff className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>
+                    {isOffline
+                      ? 'لا يوجد اتصال بالإنترنت حاليًا — البيانات المعروضة (مثل رقم الهاتف والعروض) قد تكون نسخة محفوظة قديمة. سيتم التحديث تلقائيًا فور عودة الاتصال.'
+                      : 'تعذر تحديث البيانات من الخادم الآن — قد تكون النسخة المعروضة (مثل رقم الهاتف أو العروض) نسخة محفوظة مؤقتًا.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void refreshStorefrontCatalog(false, 'manual')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>إعادة المحاولة</span>
+                </button>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
         {activeFullProduct ? (
           <Suspense
             fallback={

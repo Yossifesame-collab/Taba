@@ -38,6 +38,7 @@ import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
 import { scoreCategorySearch, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
+import { isProductPublishedToStorefront } from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 import { InfoHubTab } from './InfoHubModal';
 
@@ -110,7 +111,10 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
     };
   }, []);
 
-  const visibleProducts = useMemo(() => products.filter((p) => p.isVisible), [products]);
+  const visibleProducts = useMemo(
+    () => products.filter((p) => isProductPublishedToStorefront(p)),
+    [products]
+  );
 
   const { matchedCategories, matchedProducts, totalMatchedProducts } = useMemo(() => {
     const q = searchQuery.trim();

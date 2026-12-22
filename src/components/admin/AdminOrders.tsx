@@ -3,6 +3,7 @@ import { Clock, ExternalLink, MapPin, MessageCircle, Printer, RefreshCw, Search,
 import { useTaba } from '../../context/TabaContext';
 import { Order, OrderItem, OrderStatus } from '../../types/taba';
 import { buildStaffOrderUpdateWhatsAppUrl } from '../../utils/whatsapp';
+import { getOrderItemKey } from '../../utils/productVariants';
 
 const ALL_STATUSES: OrderStatus[] = [
   'طلب جديد',
@@ -27,6 +28,8 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
     updateOrderByStaff,
     updateOrderItemsAndFeeByStaff,
     proposeSubstituteItem,
+    hasMoreOrders,
+    loadMoreOrders,
   } = useTaba();
 
   const isOrderDelayed = (ord: Order) => {
@@ -92,7 +95,9 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
   const lastOrderIdRef = React.useRef<string | null>(null);
 
   const activeOrderSignature = activeOrder
-    ? `${activeOrder.id}:${activeOrder.status}:${activeOrder.history.length}:${activeOrder.items.length}:${activeOrder.deliveryFee}:${activeOrder.reviewedDiscount}:${activeOrder.customerApprovedTotal}:${activeOrder.priceReviewedByStaff}`
+    ? `${activeOrder.id}:${activeOrder.status}:${activeOrder.history.length}:${activeOrder.items
+        .map((i) => `${i.productId}|${i.selectedSize ?? ''}|${i.quantity}|${i.internalUnitPrice}`)
+        .join(',')}:${activeOrder.deliveryFee}:${activeOrder.reviewedDiscount}:${activeOrder.customerApprovedTotal}:${activeOrder.priceReviewedByStaff}`
     : '';
 
   React.useEffect(() => {
@@ -116,7 +121,9 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
       })
     );
     setCancelReasonInput(activeOrder.cancellationReason || '');
-    setSubTargetProductId(activeOrder.items[0]?.productId ?? '');
+    setSubTargetProductId(
+      activeOrder.items[0] ? getOrderItemKey(activeOrder.items[0], 0) : ''
+    );
     setSubProductId(currentProducts.find((p) => p.availability === 'متوفر')?.id ?? '');
     if (isOrderSwitch) {
       setNoteInput('');
@@ -319,6 +326,15 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
               );
             })
           )}
+          {hasMoreOrders && (
+            <button
+              type="button"
+              onClick={loadMoreOrders}
+              className="w-full py-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-bold text-[#1D4ED8] cursor-pointer"
+            >
+              تحميل المزيد من الطلبات (عرض {orders.length}+)
+            </button>
+          )}
         </div>
 
         {/* Selected Order Workspace */}
@@ -453,9 +469,16 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {editableItems.map((item, idx) => (
-                      <tr key={item.productId}>
+                      <tr key={getOrderItemKey(item, idx)}>
                         <td className="p-2.5 font-medium text-slate-900">
-                          {item.productName}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span>{item.productName}</span>
+                            {item.selectedSize && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-[11px] font-bold text-[#1554b9]">
+                                المقاس: {item.selectedSize}
+                              </span>
+                            )}
+                          </div>
                           {item.substitute && (
                             <div className="mt-1 text-[11px] text-amber-800">
                               بديل مقترح: {item.substitute.productName} (
@@ -693,11 +716,15 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                   onChange={(e) => setSubTargetProductId(e.target.value)}
                   className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
                 >
-                  {activeOrder.items.map((it) => (
-                    <option key={it.productId} value={it.productId}>
-                      الصنف الأصلي: {it.productName}
-                    </option>
-                  ))}
+                  {activeOrder.items.map((it, idx) => {
+                    const key = getOrderItemKey(it, idx);
+                    return (
+                      <option key={key} value={key}>
+                        الصنف الأصلي: {it.productName}
+                        {it.selectedSize ? ` (المقاس: ${it.selectedSize})` : ''}
+                      </option>
+                    );
+                  })}
                 </select>
                 <select
                   value={subProductId}

@@ -15,6 +15,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -37,6 +38,24 @@ import {
   INITIAL_SETTINGS,
   INITIAL_ZONES,
 } from '../data/tabaSeed';
+import { STAGED_CATALOG_UPDATES } from '../data/catalogUpdateStaging';
+import {
+  computeOrderFingerprint,
+  getMissingStagedProducts,
+  matchesOrderItemTarget,
+  resolveLiveCategoryId,
+  TEMPORARILY_SKIPPED_STAGED_IDS,
+} from '../utils/productVariants';
+import { buildOrderValidationPlan } from '../utils/orderValidationChunks';
+import {
+  CACHE_SCHEMA_VERSION,
+  CatalogSyncReason,
+  isNavigatorOffline,
+  resolveInitialBanners,
+  shouldRefreshFullCatalog,
+  shouldRevalidateLiveMeta,
+  unregisterLegacyServiceWorkers,
+} from '../utils/cacheFreshness';
 import {
   auth,
   classifyFirebaseError,
@@ -103,7 +122,10 @@ import {
 } from '../utils/catalogMigration';
 import { recordAppError } from '../utils/errorMonitor';
 import {
+  appendSuggestionBatchMarker,
   computeMissingProductFingerprint,
+  MissingProductBatchItemInput,
+  validateMissingProductBatch,
   validateMissingProductPayload,
 } from '../utils/missingProduct';
 import { normalizePhoneDigits } from '../utils/phone';
@@ -120,8 +142,11 @@ const MY_ORDER_STATUS_KEY = 'taba_order_status_snapshots_v1';
 const BANNERS_CACHE_KEY = 'taba_banners_cache_v1';
 const SETTINGS_CACHE_KEY = 'taba_settings_cache_v1';
 const CATALOG_CACHE_KEY = 'taba_catalog_cache_v2';
-const CATALOG_TTL_MS = 3 * 60 * 1000;
+const CATALOG_TTL_MS = 20 * 60 * 1000;
+const STOREFRONT_VISIBILITY_THROTTLE_MS = 5 * 60 * 1000;
 const CATALOG_SEEDED_KEY = 'taba_catalog_seeded_v1';
+const CATALOG_MIGRATION_DONE_KEY = 'taba_catalog_migration_v2_done';
+const DEFAULT_ADMIN_PAGE_SIZE = 50;
 const LAST_AUTO_BACKUP_KEY = 'taba_last_auto_backup_at_v1';
 const PRE_RESTORE_LOCAL_KEY = 'taba_pre_restore_rollback_v1';
 
@@ -162,6 +187,8 @@ interface PersistedState {
 interface TabaContextValue extends PersistedState {
   currentView: 'store' | 'admin';
   setCurrentView: (view: 'store' | 'admin') => void;
+  activeAdminSection: string;
+  setActiveAdminSection: (section: string) => void;
   currentStaff: StaffUser | null;
   authReady: boolean;
   authError: string | null;
@@ -169,7 +196,22 @@ interface TabaContextValue extends PersistedState {
   primaryOwnerUid: string | null;
   isCloudLoading: boolean;
   isBannersReady: boolean;
-  refreshStorefrontCatalog: (force?: boolean) => Promise<void>;
+  isOffline: boolean;
+  isUsingCachedData: boolean;
+  lastSyncedAt: number | null;
+  refreshStorefrontCatalog: (force?: boolean, reason?: CatalogSyncReason) => Promise<void>;
+  hasMoreOrders: boolean;
+  loadMoreOrders: () => void;
+  hasMoreAuditLog: boolean;
+  loadMoreAuditLog: () => void;
+  hasMorePriceStockLogs: boolean;
+  loadMorePriceStockLogs: () => void;
+  hasMoreComplaints: boolean;
+  loadMoreComplaints: () => void;
+  hasMoreReturnRequests: boolean;
+  loadMoreReturnRequests: () => void;
+  hasMoreMissingRequests: boolean;
+  loadMoreMissingRequests: () => void;
   notifications: AdminNotification[];
   unreadNotificationsCount: number;
   backupSnapshots: BackupSnapshot[];
@@ -244,7 +286,7 @@ interface TabaContextValue extends PersistedState {
       detailedAddress: string;
       landmark: string;
       notes: string;
-      items: Array<{ productId: string; quantity: number }>;
+      items: Array<{ productId: string; quantity: number; selectedSize?: string }>;
     },
     customerSecret?: string
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -315,7 +357,15 @@ interface TabaContextValue extends PersistedState {
   ) => Promise<{ ok: boolean; error?: string }>;
   saveProduct: (
     product: Omit<Product, 'id' | 'createdAt' | 'requestCount'> & { id?: string }
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; productId?: string }>;
+  stageConfirmedCatalogForReview: () => Promise<{
+    ok: boolean;
+    addedCount?: number;
+    skippedCount?: number;
+    missingCategoryCount?: number;
+    temporarilyDeferredCount?: number;
+    error?: string;
+  }>;
   deleteProduct: (productId: string) => Promise<{ ok: boolean; error?: string }>;
   submitMissingProductRequest: (payload: {
     productName: string;
@@ -326,6 +376,12 @@ interface TabaContextValue extends PersistedState {
     notes: string;
     imageUrl?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  submitMissingProductRequestsBatch: (payload: {
+    mode: MissingProductMode;
+    customerName?: string;
+    customerPhone?: string;
+    items: MissingProductBatchItemInput[];
+  }) => Promise<{ ok: boolean; submittedCount?: number; error?: string }>;
   updateMissingProductStatus: (
     requestId: string,
     status: MissingProductStatus,
@@ -515,7 +571,7 @@ function loadCachedBanners(): Banner[] | null {
     const raw = localStorage.getItem(BANNERS_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed) && parsed.length > 0) {
+    if (Array.isArray(parsed)) {
       return parsed.map((b) => normalizeBannerCopy(b as Banner));
     }
   } catch {
@@ -574,11 +630,13 @@ interface CachedStoreCatalog {
   categories: Category[];
   products: Product[];
   banners: Banner[];
+  hasExplicitBanners?: boolean;
   zones: DeliveryZone[];
   faqs: FaqItem[];
   reviews: ProductReview[];
   settings: StoreSettings;
   catalogUpdatedAt?: string;
+  cacheVersion?: number;
   syncedAt: number;
 }
 
@@ -589,17 +647,20 @@ function loadCachedCatalog(): CachedStoreCatalog | null {
     const parsed = JSON.parse(raw) as Partial<CachedStoreCatalog>;
     if (!parsed || typeof parsed !== 'object') return null;
     if (!Array.isArray(parsed.categories) || !Array.isArray(parsed.products)) return null;
+    const hasBannersArray = Array.isArray(parsed.banners);
     return {
       categories: parsed.categories,
       products: parsed.products,
-      banners: Array.isArray(parsed.banners)
-        ? parsed.banners.map((b) => normalizeBannerCopy(b as Banner))
+      banners: hasBannersArray
+        ? (parsed.banners as Banner[]).map((b) => normalizeBannerCopy(b))
         : [],
+      hasExplicitBanners: Boolean(parsed.hasExplicitBanners || (hasBannersArray && parsed.cacheVersion === CACHE_SCHEMA_VERSION)),
       zones: Array.isArray(parsed.zones) ? parsed.zones : [],
       faqs: Array.isArray(parsed.faqs) ? parsed.faqs : [],
       reviews: Array.isArray(parsed.reviews) ? parsed.reviews : [],
       settings: mergeSettingsWithDefaults(parsed.settings),
       catalogUpdatedAt: parsed.catalogUpdatedAt,
+      cacheVersion: typeof parsed.cacheVersion === 'number' ? parsed.cacheVersion : undefined,
       syncedAt: typeof parsed.syncedAt === 'number' ? parsed.syncedAt : 0,
     };
   } catch {
@@ -890,11 +951,12 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : INITIAL_PRODUCTS
   );
   const [privatePricingMap, setPrivatePricingMap] = useState<Record<string, number>>({});
-  const [banners, setBanners] = useState<Banner[]>(
-    () =>
-      initialCachedCatalog && initialCachedCatalog.banners.length > 0
-        ? initialCachedCatalog.banners
-        : initialCachedBanners ?? INITIAL_BANNERS.map(normalizeBannerCopy)
+  const [banners, setBanners] = useState<Banner[]>(() =>
+    resolveInitialBanners(
+      initialCachedCatalog,
+      initialCachedBanners,
+      INITIAL_BANNERS.map(normalizeBannerCopy)
+    )
   );
   const [zones, setZones] = useState<DeliveryZone[]>(
     () =>
@@ -970,16 +1032,58 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [isBannersReady, setIsBannersReady] = useState<boolean>(
     () =>
       Boolean(
-        (initialCachedCatalog && initialCachedCatalog.banners.length > 0) ||
-          (initialCachedBanners && initialCachedSettings)
+        initialCachedCatalog?.hasExplicitBanners ||
+          (initialCachedCatalog && initialCachedCatalog.banners.length > 0) ||
+          (initialCachedBanners !== null && initialCachedSettings)
       )
   );
+  const [isOffline, setIsOffline] = useState<boolean>(() => isNavigatorOffline());
+  const [isUsingCachedData, setIsUsingCachedData] = useState<boolean>(() => isNavigatorOffline());
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(() =>
+    initialCachedCatalog && initialCachedCatalog.syncedAt > 0 ? initialCachedCatalog.syncedAt : null
+  );
+  const [activeAdminSection, setActiveAdminSection] = useState<string>('overview');
+  const [ordersLimit, setOrdersLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMoreOrders, setHasMoreOrders] = useState<boolean>(false);
+  const [auditLogLimit, setAuditLogLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMoreAuditLog, setHasMoreAuditLog] = useState<boolean>(false);
+  const [priceStockLogsLimit, setPriceStockLogsLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMorePriceStockLogs, setHasMorePriceStockLogs] = useState<boolean>(false);
+  const [complaintsLimit, setComplaintsLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMoreComplaints, setHasMoreComplaints] = useState<boolean>(false);
+  const [returnRequestsLimit, setReturnRequestsLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMoreReturnRequests, setHasMoreReturnRequests] = useState<boolean>(false);
+  const [missingRequestsLimit, setMissingRequestsLimit] = useState<number>(DEFAULT_ADMIN_PAGE_SIZE);
+  const [hasMoreMissingRequests, setHasMoreMissingRequests] = useState<boolean>(false);
+  const loadMoreOrders = useCallback(() => setOrdersLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE), []);
+  const loadMoreAuditLog = useCallback(() => setAuditLogLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE), []);
+  const loadMorePriceStockLogs = useCallback(
+    () => setPriceStockLogsLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE),
+    []
+  );
+  const loadMoreComplaints = useCallback(
+    () => setComplaintsLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE),
+    []
+  );
+  const loadMoreReturnRequests = useCallback(
+    () => setReturnRequestsLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE),
+    []
+  );
+  const loadMoreMissingRequests = useCallback(
+    () => setMissingRequestsLimit((n) => n + DEFAULT_ADMIN_PAGE_SIZE),
+    []
+  );
   const inFlightOrderKeysRef = useRef<Set<string>>(new Set());
+  const inFlightOrderFingerprintsRef = useRef<Set<string>>(new Set());
   const inFlightMissingKeysRef = useRef<Set<string>>(new Set());
   const inFlightMiscKeysRef = useRef<Set<string>>(new Set());
   const isBootstrappingOwnerRef = useRef(false);
   const isSelfDeletingRef = useRef(false);
   const hasUpgraded18To19Ref = useRef(false);
+  const hasTestedConnectionRef = useRef(false);
+  const lastCatalogCheckAtRef = useRef<number>(0);
+  const lastLiveMetaCheckAtRef = useRef<number>(0);
+  const catalogRefreshInFlightRef = useRef<boolean>(false);
   const storefrontSyncedOnceRef = useRef(false);
   const settingsDebounceTimerRef = useRef<number | null>(null);
   const settingsFlushChainRef = useRef<Promise<{ ok: boolean; error?: string }>>(
@@ -996,11 +1100,16 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         categories: patch.categories ?? prev?.categories ?? categories,
         products: patch.products ?? prev?.products ?? rawProducts,
         banners: patch.banners ?? prev?.banners ?? banners,
+        hasExplicitBanners:
+          patch.banners !== undefined
+            ? true
+            : patch.hasExplicitBanners ?? prev?.hasExplicitBanners ?? false,
         zones: patch.zones ?? prev?.zones ?? zones,
         faqs: patch.faqs ?? prev?.faqs ?? faqs,
         reviews: patch.reviews ?? prev?.reviews ?? reviews,
         settings: nextSettings,
         catalogUpdatedAt: patch.catalogUpdatedAt ?? nextSettings.catalogUpdatedAt ?? prev?.catalogUpdatedAt,
+        cacheVersion: patch.cacheVersion ?? prev?.cacheVersion ?? CACHE_SCHEMA_VERSION,
         syncedAt: patch.syncedAt ?? prev?.syncedAt ?? Date.now(),
       });
     },
@@ -1118,9 +1227,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [currentStaff, persistSnapshotToLocalCatalog, writeSettingsDocSerialized]);
 
   useEffect(() => {
-    if (currentView !== 'admin') return;
+    if (currentView !== 'admin' || currentStaff || hasTestedConnectionRef.current) return;
+    hasTestedConnectionRef.current = true;
     void testConnection();
-  }, [currentView]);
+  }, [currentView, currentStaff]);
 
   useEffect(() => {
     try {
@@ -1481,13 +1591,60 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
   }, [resolveStaffFromUid]);
 
-  // Cache-first Storefront Sync via bounded getDocs (zero permanent listeners for public visitors)
-  const refreshStorefrontCatalog = useCallback(async (force = false) => {
+  // Clean up any legacy Service Workers / CacheStorage once on boot (preserves all localStorage user data)
+  useEffect(() => {
+    void unregisterLegacyServiceWorkers();
+  }, []);
+
+  // Hybrid Storefront Sync:
+  // - Always revalidates live settings/store (phone number, hours, maintenance) & banners on visit / reconnect / bfcache restore
+  //   so edited or deleted banners and changed phone numbers never stay stale on returning devices.
+  // - Keeps the large products/categories/zones/faqs/reviews catalog cached for CATALOG_TTL_MS (20 min) unless catalogUpdatedAt changes.
+  const refreshStorefrontCatalog = useCallback(async (force = false, reason: CatalogSyncReason = 'manual') => {
+    if (catalogRefreshInFlightRef.current && !force) return;
+
+    const cached = loadCachedCatalog();
+    const nowMs = Date.now();
+    const hasWarmCache = Boolean(
+      cached && cached.categories.length > 0 && cached.products.length > 0
+    );
+
+    if (isNavigatorOffline()) {
+      setIsOffline(true);
+      setIsUsingCachedData(true);
+      setIsBannersReady(true);
+      setIsCloudLoading(false);
+      return;
+    }
+
+    const needLiveMeta = shouldRevalidateLiveMeta({
+      force,
+      reason,
+      hasCheckedOnce: storefrontSyncedOnceRef.current,
+      cachedSchemaVersion: cached?.cacheVersion,
+      lastMetaCheckAt: lastLiveMetaCheckAtRef.current,
+      nowMs,
+    });
+
+    if (!needLiveMeta && !force && hasWarmCache && cached && nowMs - cached.syncedAt < CATALOG_TTL_MS) {
+      setIsBannersReady(true);
+      setIsCloudLoading(false);
+      return;
+    }
+
+    catalogRefreshInFlightRef.current = true;
     try {
-      const cached = loadCachedCatalog();
-      const settingsSnap = await getDoc(doc(db, 'settings', 'store'));
+      lastLiveMetaCheckAtRef.current = nowMs;
+
+      // Always read live settings + banners directly from server so phone & banner edits/deletes propagate immediately
+      const [settingsSnap, banSnap] = await Promise.all([
+        getDocWithRetry(doc(db, 'settings', 'store'), 2, true),
+        getDocsFromServer(collection(db, 'banners')),
+      ]);
+
       let remoteSettings = settingsRef.current;
       let remoteCatalogUpdatedAt: string | undefined;
+      const storeInitialized = settingsSnap.exists();
 
       if (settingsSnap.exists()) {
         const rawSettings = settingsSnap.data() as Partial<StoreSettings>;
@@ -1498,45 +1655,52 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         saveCachedSettings(remoteSettings);
       }
 
-      const cacheFresh =
-        !force &&
-        cached &&
-        cached.categories.length > 0 &&
-        cached.products.length > 0 &&
-        Date.now() - cached.syncedAt < CATALOG_TTL_MS &&
-        (!remoteCatalogUpdatedAt || cached.catalogUpdatedAt === remoteCatalogUpdatedAt);
-
-      if (cacheFresh && storefrontSyncedOnceRef.current) {
-        setIsBannersReady(true);
-        setIsCloudLoading(false);
-        return;
+      // Atomically replace banners with the exact server array (including [] if all banners were deleted)
+      const nextBans = banSnap.docs
+        .map((d) => normalizeBannerCopy(d.data() as Banner))
+        .sort((a, b) => a.sortOrder - b.sortOrder);
+      if (!banSnap.empty || storeInitialized) {
+        setBanners(nextBans);
+        saveCachedBanners(nextBans);
       }
 
-      if (
-        !force &&
-        cached &&
-        cached.categories.length > 0 &&
-        cached.products.length > 0 &&
-        remoteCatalogUpdatedAt &&
-        cached.catalogUpdatedAt === remoteCatalogUpdatedAt &&
-        Date.now() - cached.syncedAt < 30 * 60 * 1000
-      ) {
+      const syncedNow = Date.now();
+      setIsOffline(false);
+      setIsUsingCachedData(false);
+      setLastSyncedAt(syncedNow);
+
+      const needFullCatalog = shouldRefreshFullCatalog({
+        force,
+        hasWarmCatalog: hasWarmCache,
+        cachedSchemaVersion: cached?.cacheVersion,
+        cachedSyncedAt: cached?.syncedAt ?? 0,
+        catalogTtlMs: CATALOG_TTL_MS,
+        remoteCatalogUpdatedAt,
+        cachedCatalogUpdatedAt: cached?.catalogUpdatedAt,
+        nowMs: syncedNow,
+      });
+
+      if (!needFullCatalog && cached) {
+        persistSnapshotToLocalCatalog({
+          settings: remoteSettings,
+          banners: !banSnap.empty || storeInitialized ? nextBans : cached.banners,
+          hasExplicitBanners: !banSnap.empty || storeInitialized || cached.hasExplicitBanners,
+          catalogUpdatedAt: remoteCatalogUpdatedAt ?? remoteSettings.catalogUpdatedAt ?? cached.catalogUpdatedAt,
+          cacheVersion: CACHE_SCHEMA_VERSION,
+        });
         storefrontSyncedOnceRef.current = true;
-        setIsBannersReady(true);
-        setIsCloudLoading(false);
         return;
       }
 
-      const [catSnap, prodSnap, banSnap, zoneSnap, faqSnap, revSnap] = await Promise.all([
-        getDocs(collection(db, 'categories')),
-        getDocs(collection(db, 'products')),
-        getDocs(collection(db, 'banners')),
-        getDocs(collection(db, 'zones')),
-        getDocs(collection(db, 'faqs')),
-        getDocs(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120))),
+      lastCatalogCheckAtRef.current = syncedNow;
+      const [catSnap, prodSnap, zoneSnap, faqSnap, revSnap] = await Promise.all([
+        getDocsFromServer(collection(db, 'categories')),
+        getDocsFromServer(collection(db, 'products')),
+        getDocsFromServer(collection(db, 'zones')),
+        getDocsFromServer(collection(db, 'faqs')),
+        getDocsFromServer(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120))),
       ]);
 
-      const storeInitialized = settingsSnap.exists();
       const nextCats = !catSnap.empty
         ? catSnap.docs.map((d) => d.data() as Category).sort((a, b) => a.sortOrder - b.sortOrder)
         : storeInitialized
@@ -1549,13 +1713,6 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : storeInitialized
         ? []
         : rawProducts;
-      const nextBans = !banSnap.empty
-        ? banSnap.docs
-            .map((d) => normalizeBannerCopy(d.data() as Banner))
-            .sort((a, b) => a.sortOrder - b.sortOrder)
-        : storeInitialized
-        ? []
-        : banners;
       const nextZones = !zoneSnap.empty
         ? zoneSnap.docs.map((d) => d.data() as DeliveryZone)
         : storeInitialized
@@ -1572,10 +1729,6 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!catSnap.empty || storeInitialized) setCategories(nextCats);
       if (!prodSnap.empty || storeInitialized) setRawProducts(nextProds);
-      if (!banSnap.empty || storeInitialized) {
-        setBanners(nextBans);
-        saveCachedBanners(nextBans);
-      }
       if (!zoneSnap.empty || storeInitialized) setZones(nextZones);
       if (!faqSnap.empty || storeInitialized) setFaqs(nextFaqs);
       setReviews(nextRevs);
@@ -1583,18 +1736,23 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       saveCachedCatalog({
         categories: nextCats,
         products: nextProds,
-        banners: nextBans,
+        banners: !banSnap.empty || storeInitialized ? nextBans : banners,
+        hasExplicitBanners: !banSnap.empty || storeInitialized,
         zones: nextZones,
         faqs: nextFaqs,
         reviews: nextRevs,
         settings: remoteSettings,
         catalogUpdatedAt: remoteCatalogUpdatedAt ?? remoteSettings.catalogUpdatedAt,
+        cacheVersion: CACHE_SCHEMA_VERSION,
         syncedAt: Date.now(),
       });
       storefrontSyncedOnceRef.current = true;
     } catch (err) {
       console.warn('Storefront catalog sync notice (keeping cached data):', err);
       const classified = classifyFirebaseError(err);
+      const networkDown = classified.reason === 'offline' || isNavigatorOffline();
+      setIsOffline(networkDown);
+      setIsUsingCachedData(true);
       recordAppError({
         source: 'catalog',
         code: classified.code,
@@ -1602,6 +1760,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         details: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      catalogRefreshInFlightRef.current = false;
       setIsBannersReady(true);
       setIsCloudLoading(false);
     }
@@ -1739,28 +1898,54 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const readinessFallbackTimer = window.setTimeout(() => {
       setIsBannersReady(true);
     }, 2000);
-    void refreshStorefrontCatalog(false);
+    void refreshStorefrontCatalog(false, 'init');
 
     const onVisibilityChange = () => {
       if (!document.hidden) {
-        void refreshStorefrontCatalog(false);
+        void refreshStorefrontCatalog(false, 'visibility');
+      }
+    };
+    const onOnline = () => {
+      void refreshStorefrontCatalog(false, 'online');
+    };
+    const onOffline = () => {
+      setIsOffline(true);
+      setIsUsingCachedData(true);
+    };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        void refreshStorefrontCatalog(false, 'pageshow');
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('pageshow', onPageShow);
     return () => {
       window.clearTimeout(readinessFallbackTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pageshow', onPageShow);
     };
   }, [useLiveCatalogListeners, refreshStorefrontCatalog, persistSnapshotToLocalCatalog]);
 
-  // Persist 18 -> 19 / 2008 -> 2007 copy cleanup & legacy price isolation once when authorized staff signs in
+  // Persist 18 -> 19 / 2008 -> 2007 copy cleanup & legacy price isolation once when authorized staff enters Admin
   useEffect(() => {
-    if (!currentStaff || hasUpgraded18To19Ref.current) return;
+    if (!useLiveCatalogListeners || !currentStaff || hasUpgraded18To19Ref.current) return;
     const canEditHomepage =
       currentStaff.role === 'owner' || currentStaff.permissions.manageHomepage;
     const canEditProducts =
       currentStaff.role === 'owner' || currentStaff.permissions.manageProducts;
     if (!canEditHomepage && !canEditProducts) return;
+    try {
+      if (localStorage.getItem(CATALOG_MIGRATION_DONE_KEY) === '1') {
+        hasUpgraded18To19Ref.current = true;
+        return;
+      }
+    } catch {
+      // Ignore storage read failure
+    }
 
     void (async () => {
       try {
@@ -1810,6 +1995,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           await commitBatchedOps(migrationOps);
         }
         hasUpgraded18To19Ref.current = true;
+        try {
+          localStorage.setItem(CATALOG_MIGRATION_DONE_KEY, '1');
+        } catch {
+          // Ignore storage write failure
+        }
       } catch (err) {
         console.warn('Bootstrap catalog migration notice:', err);
         recordAppError({
@@ -1820,17 +2010,20 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
     })();
-  }, [currentStaff, persistSnapshotToLocalCatalog]);
+  }, [useLiveCatalogListeners, currentStaff, persistSnapshotToLocalCatalog]);
 
-  // Reviews listener (active only in Admin view or when staff manages reviews; storefront uses refreshStorefrontCatalog)
+  // Reviews listener (lazy: active only in Admin on relevant tabs; storefront uses refreshStorefrontCatalog)
   const canManageReviews = Boolean(
     currentStaff && (currentStaff.role === 'owner' || currentStaff.permissions.manageReviews)
   );
+  const needReviewsInAdmin = ['overview', 'notifications', 'reviews', 'reports', 'backup'].includes(
+    activeAdminSection
+  );
   useEffect(() => {
-    if (!authReady || !useLiveCatalogListeners) return;
+    if (!authReady || !useLiveCatalogListeners || !needReviewsInAdmin) return;
     const revQuery = canManageReviews
-      ? query(collection(db, 'reviews'), limit(200))
-      : query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120));
+      ? query(collection(db, 'reviews'), limit(120))
+      : query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(100));
 
     const unsub = onSnapshot(
       revQuery,
@@ -1863,7 +2056,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     );
     return () => unsub();
-  }, [authReady, useLiveCatalogListeners, canManageReviews, resolveStaffFromUid]);
+  }, [authReady, useLiveCatalogListeners, needReviewsInAdmin, canManageReviews, resolveStaffFromUid]);
 
   // Authenticated Staff-Only Real-time Subscriptions (strictly permission-scoped to match Firestore rules)
   const staffIdentityKey = currentStaff ? `${currentStaff.id}:${currentStaff.role}` : null;
@@ -1884,6 +2077,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setPrivatePricingMap({});
       setReadNotificationIds([]);
       setDismissedNotificationIds([]);
+      return;
+    }
+
+    // Never attach permanent staff listeners while browsing the storefront
+    if (!useLiveCatalogListeners) {
       return;
     }
 
@@ -1984,7 +2182,20 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       )
     );
 
-    if (isOwner || perms.manageProducts || perms.manageOrders || perms.viewReports) {
+    const sec = activeAdminSection;
+    const needPricing = ['overview', 'products', 'orders', 'reports', 'offers', 'missing-requests', 'backup'].includes(sec);
+    const needOrders = ['overview', 'notifications', 'orders', 'returns', 'reports', 'delivery', 'backup'].includes(sec);
+    const needOrderActions = ['overview', 'notifications', 'orders'].includes(sec);
+    const needComplaints = ['overview', 'notifications', 'delivery', 'reports', 'backup'].includes(sec);
+    const needReturns = ['overview', 'notifications', 'returns', 'orders', 'reports', 'delivery', 'backup'].includes(sec);
+    const needStaffList = ['staff', 'returns', 'orders', 'overview'].includes(sec);
+    const needCoupons = ['offers', 'orders', 'overview', 'backup'].includes(sec);
+    const needAuditLog = sec === 'staff';
+    const needBackups = sec === 'backup';
+    const needMissingAndFeedback = ['missing-requests', 'notifications', 'overview'].includes(sec);
+    const needPriceStockLogs = ['reports', 'products', 'staff'].includes(sec);
+
+    if (needPricing && (isOwner || perms.manageProducts || perms.manageOrders || perms.viewReports)) {
       unsubs.push(
         onSnapshot(
           collection(db, 'product_pricing'),
@@ -2002,62 +2213,62 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'product_pricing')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageProducts && !perms.manageOrders && !perms.viewReports) {
       setPrivatePricingMap({});
     }
 
-    if (isOwner || perms.manageOrders || perms.viewReports || perms.manageDelivery) {
+    if (needOrders && (isOwner || perms.manageOrders || perms.viewReports || perms.manageDelivery)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'orders'), limit(250)),
+          query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(ordersLimit)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as Order)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            const list = snap.docs.map((d) => d.data() as Order);
             setOrders(list);
+            setHasMoreOrders(snap.docs.length >= ordersLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'orders')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageOrders && !perms.viewReports && !perms.manageDelivery) {
       setOrders([]);
+      setHasMoreOrders(false);
     }
 
-    if (isOwner || perms.manageDelivery || perms.manageOrders || perms.manageReviews) {
+    if (needComplaints && (isOwner || perms.manageDelivery || perms.manageOrders || perms.manageReviews)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'complaints'), limit(150)),
+          query(collection(db, 'complaints'), orderBy('createdAt', 'desc'), limit(complaintsLimit)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as ComplaintSuggestion)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            const list = snap.docs.map((d) => d.data() as ComplaintSuggestion);
             setComplaints(list);
+            setHasMoreComplaints(snap.docs.length >= complaintsLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'complaints')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageDelivery && !perms.manageOrders && !perms.manageReviews) {
       setComplaints([]);
+      setHasMoreComplaints(false);
     }
 
-    if (isOwner || perms.manageOrders || perms.manageDelivery) {
+    if (needReturns && (isOwner || perms.manageOrders || perms.manageDelivery)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'return_requests'), limit(150)),
+          query(collection(db, 'return_requests'), orderBy('createdAt', 'desc'), limit(returnRequestsLimit)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as ReturnRequest)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            const list = snap.docs.map((d) => d.data() as ReturnRequest);
             setReturnRequests(list);
+            setHasMoreReturnRequests(snap.docs.length >= returnRequestsLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'return_requests')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageOrders && !perms.manageDelivery) {
       setReturnRequests([]);
+      setHasMoreReturnRequests(false);
     }
 
-    if (isOwner || perms.manageOrders || perms.manageDelivery) {
+    if (needStaffList && (isOwner || perms.manageOrders || perms.manageDelivery)) {
       unsubs.push(
         onSnapshot(
           collection(db, 'staff_users'),
@@ -2067,11 +2278,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'staff_users')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageOrders && !perms.manageDelivery) {
       setStaffUsers([currentStaff]);
     }
 
-    if (isOwner || perms.manageOffers || perms.manageOrders) {
+    if (needCoupons && (isOwner || perms.manageOffers || perms.manageOrders)) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'coupons'), limit(100)),
@@ -2081,7 +2292,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'coupons')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageOffers && !perms.manageOrders) {
       setCoupons([]);
     }
 
@@ -2107,8 +2318,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       )
     );
 
-    // Automatically apply customer pre-prep actions onto staff orders collection atomically
-    if (isOwner || perms.manageOrders) {
+    // Automatically apply customer pre-prep actions onto staff orders collection atomically (when viewing orders/overview/notifications)
+    if (needOrderActions && (isOwner || perms.manageOrders)) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'order_customer_actions'), limit(50)),
@@ -2241,21 +2452,23 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       );
     }
 
-    if (isOwner || perms.viewAuditLog) {
+    if (needAuditLog && (isOwner || perms.viewAuditLog)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'audit_log'), orderBy('timestamp', 'desc'), limit(150)),
+          query(collection(db, 'audit_log'), orderBy('timestamp', 'desc'), limit(auditLogLimit)),
           (snap) => {
             setAuditLog(snap.docs.map((d) => d.data() as AuditLogEntry));
+            setHasMoreAuditLog(snap.docs.length >= auditLogLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'audit_log')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.viewAuditLog) {
       setAuditLog([]);
+      setHasMoreAuditLog(false);
     }
 
-    if (isOwner || perms.manageDelivery || perms.manageHomepage) {
+    if (needBackups && (isOwner || perms.manageDelivery || perms.manageHomepage)) {
       unsubs.push(
         onSnapshot(
           query(collection(db, 'backup_snapshots'), orderBy('createdAt', 'desc'), limit(5)),
@@ -2265,75 +2478,90 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'backup_snapshots')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageDelivery && !perms.manageHomepage) {
       setBackupSnapshots([]);
     }
 
-    if (isOwner || perms.manageProducts || perms.manageOrders) {
+    if (needMissingAndFeedback && (isOwner || perms.manageProducts || perms.manageOrders)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'missing_product_requests'), limit(150)),
+          query(
+            collection(db, 'missing_product_requests'),
+            orderBy('createdAt', 'desc'),
+            limit(missingRequestsLimit)
+          ),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as MissingProductRequest)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            setMissingProductRequests(list);
+            setMissingProductRequests(snap.docs.map((d) => d.data() as MissingProductRequest));
+            setHasMoreMissingRequests(snap.docs.length >= missingRequestsLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'missing_product_requests')
         )
       );
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'stock_alerts'), limit(150)),
+          query(collection(db, 'stock_alerts'), orderBy('createdAt', 'desc'), limit(50)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as StockAlertSubscription)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            setStockAlerts(list);
+            setStockAlerts(snap.docs.map((d) => d.data() as StockAlertSubscription));
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'stock_alerts')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageProducts && !perms.manageOrders) {
       setMissingProductRequests([]);
+      setHasMoreMissingRequests(false);
       setStockAlerts([]);
     }
 
-    if (isOwner || perms.manageReviews || perms.manageOrders) {
+    if (needMissingAndFeedback && (isOwner || perms.manageReviews || perms.manageOrders)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'site_feedback'), limit(150)),
+          query(collection(db, 'site_feedback'), orderBy('createdAt', 'desc'), limit(50)),
           (snap) => {
-            const list = snap.docs
-              .map((d) => d.data() as SiteExperienceFeedback)
-              .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-            setSiteFeedback(list);
+            setSiteFeedback(snap.docs.map((d) => d.data() as SiteExperienceFeedback));
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'site_feedback')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.manageReviews && !perms.manageOrders) {
       setSiteFeedback([]);
     }
 
-    if (isOwner || perms.viewReports || perms.manageProducts) {
+    if (needPriceStockLogs && (isOwner || perms.viewReports || perms.manageProducts)) {
       unsubs.push(
         onSnapshot(
-          query(collection(db, 'price_stock_logs'), orderBy('changedAt', 'desc'), limit(150)),
+          query(
+            collection(db, 'price_stock_logs'),
+            orderBy('changedAt', 'desc'),
+            limit(priceStockLogsLimit)
+          ),
           (snap) => {
             setPriceStockLogs(snap.docs.map((d) => d.data() as PriceStockLogEntry));
+            setHasMorePriceStockLogs(snap.docs.length >= priceStockLogsLimit);
           },
           (err) => void handleStaffListenerError(err, OperationType.LIST, 'price_stock_logs')
         )
       );
-    } else {
+    } else if (!isOwner && !perms.viewReports && !perms.manageProducts) {
       setPriceStockLogs([]);
+      setHasMorePriceStockLogs(false);
     }
 
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [authReady, staffIdentityKey, staffPermsKey]);
+  }, [
+    authReady,
+    useLiveCatalogListeners,
+    activeAdminSection,
+    staffIdentityKey,
+    staffPermsKey,
+    ordersLimit,
+    auditLogLimit,
+    priceStockLogsLimit,
+    complaintsLimit,
+    returnRequestsLimit,
+    missingRequestsLimit,
+  ]);
 
   const buildCompactCloudBackupJson = useCallback(() => {
     const cleanStrip = <T extends Record<string, unknown>>(item: T) => {
@@ -2708,11 +2936,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       for (const item of order.items) {
         const prod = products.find((p) => p.id === item.productId);
         if (!prod || prod.availability === 'غير متوفر') continue;
-        const existing = nextCart.find((c) => c.productId === item.productId);
+        const selSize = item.selectedSize?.trim() || undefined;
+        const existing = nextCart.find((c) =>
+          matchesCartEntry(c, item.productId, undefined, selSize)
+        );
         if (existing) {
           existing.quantity += item.quantity;
         } else {
-          nextCart.push({ productId: item.productId, quantity: item.quantity });
+          nextCart.push({
+            productId: item.productId,
+            quantity: item.quantity,
+            ...(selSize ? { selectedSize: selSize } : {}),
+          });
         }
       }
       return nextCart;
@@ -2828,31 +3063,55 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }
 
-    if (cart.length > 25) {
+    if (cart.length > 100) {
       return {
         ok: false,
-        error: 'الحد الأقصى للطلب الواحد هو 25 صنفًا. يرجى تقسيم الطلب على طلبين أو تقليل عدد الأصناف.',
+        error: 'الحد الأقصى للطلب الواحد هو 100 صنف. يرجى تقسيم الطلب على طلبين أو تقليل عدد الأصناف.',
       };
     }
 
-    const items: OrderItem[] = cart
-      .map((entry) => {
-        const prod = products.find((p) => p.id === entry.productId);
-        const qty = Math.max(1, Math.min(500, Math.floor(entry.quantity || 1)));
-        if (!prod) return null;
-        const variantParts = [entry.selectedColor, entry.selectedSize].filter(Boolean);
-        const displayName =
-          variantParts.length > 0
-            ? `${prod.name} (${variantParts.join(' · ')})`.slice(0, 160)
-            : prod.name.slice(0, 160);
+    const missingCartIds: string[] = [];
+    const items: OrderItem[] = [];
+    for (const entry of cart) {
+      const prod = products.find((p) => p.id === entry.productId);
+      if (!prod) {
+        missingCartIds.push(entry.productId);
+        continue;
+      }
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(prod.id)) {
         return {
-          productId: prod.id,
-          productName: displayName,
-          quantity: qty,
-          internalUnitPrice: 0, // Never trust browser-submitted unit prices at checkout; resolved authoritatively by staff from Firestore catalog
+          ok: false,
+          error: `تعذر تسجيل المنتج «${prod.name}» بسبب معرّف غير صالح. يرجى إزالته من السلة والمحاولة مجددًا.`,
         };
-      })
-      .filter((x): x is OrderItem => x !== null);
+      }
+      const qty = Math.max(1, Math.min(500, Math.floor(Number(entry.quantity) || 1)));
+      const variantParts = [entry.selectedColor, entry.selectedSize].filter(Boolean);
+      const displayName = (
+        variantParts.length > 0
+          ? `${prod.name} (${variantParts.join(' · ')})`
+          : prod.name
+      )
+        .trim()
+        .slice(0, 160);
+      if (!displayName) {
+        return { ok: false, error: 'يوجد منتج في السلة بدون اسم صالح. يرجى مراجعة السلة.' };
+      }
+      const cleanSelectedSize = entry.selectedSize?.trim().slice(0, 40) || undefined;
+      items.push({
+        productId: prod.id,
+        productName: displayName,
+        quantity: qty,
+        ...(cleanSelectedSize ? { selectedSize: cleanSelectedSize } : {}),
+        internalUnitPrice: 0, // Never trust browser-submitted unit prices at checkout; resolved authoritatively by staff from Firestore catalog
+      });
+    }
+
+    if (missingCartIds.length > 0) {
+      return {
+        ok: false,
+        error: `يوجد ${missingCartIds.length} صنف في السلة لم يعد متاحًا بالكتالوج الحالي. يرجى تحديث السلة وإزالة الأصناف غير المتوفرة ثم إعادة تأكيد الطلب.`,
+      };
+    }
 
     if (items.length === 0) {
       return { ok: false, error: 'لم يتم العثور على المنتجات المختارة في السلة' };
@@ -2861,10 +3120,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const cleanIdemKey = payload.idempotencyKey
       ? payload.idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
       : '';
-    const orderFingerprint = `${phoneClean}|${zone.id}|${items
-      .map((it) => `${it.productId}:${it.quantity}`)
-      .sort()
-      .join(',')}`;
+    const orderFingerprint = computeOrderFingerprint(phoneClean, zone.id, items);
+
+    if (inFlightOrderFingerprintsRef.current.has(orderFingerprint)) {
+      return { ok: false, error: 'جاري تسجيل هذا الطلب حاليًا، يرجى الانتظار لحظات.' };
+    }
 
     if (cleanIdemKey) {
       if (inFlightOrderKeysRef.current.has(cleanIdemKey)) {
@@ -2909,6 +3169,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     // Cross-tab lock to prevent double-submit across multiple open browser tabs
+    const lockOwnerKey = cleanIdemKey || `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     try {
       const lockRaw = localStorage.getItem(ORDER_SUBMIT_LOCK_KEY);
       if (lockRaw) {
@@ -2920,7 +3181,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localStorage.setItem(
         ORDER_SUBMIT_LOCK_KEY,
         JSON.stringify({
-          key: cleanIdemKey || 'auto',
+          key: lockOwnerKey,
           fingerprint: orderFingerprint,
           expiresAt: Date.now() + 20000,
         })
@@ -3018,7 +3279,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (cleanIdemKey) {
       inFlightOrderKeysRef.current.add(cleanIdemKey);
     }
+    inFlightOrderFingerprintsRef.current.add(orderFingerprint);
     try {
+      const validationPlan = buildOrderValidationPlan(items);
       const batch = writeBatch(db);
       batch.set(
         doc(db, 'orders', orderId),
@@ -3029,6 +3292,12 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         })
       );
       batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(newOrder));
+      for (const chunk of validationPlan.chunks) {
+        batch.set(doc(db, 'orders', orderId, 'item_chunks', chunk.id), stripUndefined({ items: chunk.items }));
+      }
+      for (const group of validationPlan.groups) {
+        batch.set(doc(db, 'orders', orderId, 'item_groups', group.id), stripUndefined({ items: group.items }));
+      }
 
       await Promise.race([
         batch.commit(),
@@ -3093,15 +3362,36 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       if (code === 'permission-denied' || rawMessage.includes('permission-denied')) {
         try {
-          const [zoneSnap, prodSnap] = await Promise.all([
+          const checkProductIds = Array.from(new Set(items.map((it) => it.productId)));
+          const [zoneSnap, couponSnap, ...prodSnaps] = await Promise.all([
             getDoc(doc(db, 'zones', zone.id)),
-            getDoc(doc(db, 'products', items[0].productId)),
+            appliedCouponCode ? getDoc(doc(db, 'coupons', appliedCouponCode)) : Promise.resolve(null),
+            ...checkProductIds.map((pid) => getDoc(doc(db, 'products', pid))),
           ]);
-          if (!zoneSnap.exists() || !prodSnap.exists()) {
+          if (!zoneSnap.exists()) {
             return {
               ok: false,
               error:
-                'المنتجات أو مناطق التوصيل غير مهيّأة في قاعدة البيانات السحابية بعد. افتح لوحة الإدارة (#/admin) وسجّل الدخول بحساب المالك ليتم رفع البيانات تلقائيًا ثم أعد المحاولة.',
+                'منطقة التوصيل غير مهيّأة في قاعدة البيانات السحابية. يرجى تحديث الصفحة والمحاولة مرة أخرى.',
+            };
+          }
+          if (appliedCouponCode && (!couponSnap || !couponSnap.exists())) {
+            return {
+              ok: false,
+              error: `كود الكوبون (${appliedCouponCode}) غير موجود حاليًا في قاعدة البيانات. يرجى إزالة الكوبون أو إعادة التحقق منه.`,
+            };
+          }
+          const missingNames: string[] = [];
+          prodSnaps.forEach((pSnap, idx) => {
+            if (!pSnap.exists()) {
+              const matched = items.find((it) => it.productId === checkProductIds[idx]);
+              missingNames.push(matched?.productName ?? checkProductIds[idx]);
+            }
+          });
+          if (missingNames.length > 0) {
+            return {
+              ok: false,
+              error: `تعذر تسجيل الطلب لأن المنتجات التالية لم تعد موجودة بقاعدة البيانات: (${missingNames.slice(0, 3).join('، ')}). يرجى إزالتها من السلة ثم إعادة المحاولة.`,
             };
           }
           const remoteZone = zoneSnap.data() as Partial<DeliveryZone>;
@@ -3116,14 +3406,24 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 'تم تعديل بيانات منطقة التوصيل أو رسومها في لوحة الإدارة، يرجى تحديث الصفحة ثم إعادة تسجيل الطلب.',
             };
           }
-        } catch {
-          // Fall through to rules notice if diagnostic read itself is blocked
+          return {
+            ok: false,
+            error: `تم رفض عملية تسجيل الطلب من قواعد الأمان (${code || 'permission-denied'}) رغم سلامة المنطقة وجميع المنتجات (${checkProductIds.length} صنف${appliedCouponCode ? ' + الكوبون' : ''}). قد يكون هناك تعارض بين نسخة الواجهة ونسخة قواعد Firestore المنشورة على المشروع.`,
+          };
+        } catch (diagErr) {
+          const diagMsg = diagErr instanceof Error ? diagErr.message : String(diagErr);
+          const diagCode = (diagErr as { code?: string })?.code ?? 'diagnostic_failed';
+          recordAppError({
+            source: 'order',
+            code: diagCode,
+            messageAr: 'تعذر إتمام الفحص التشخيصي بعد رفض تسجيل الطلب',
+            details: `${rawMessage} | diag: ${diagMsg}`,
+          });
+          return {
+            ok: false,
+            error: `تم رفض تسجيل الطلب من قواعد الأمان (${code || 'permission-denied'})، كما تعذر إكمال الفحص التشخيصي (${diagCode}). يرجى التحقق من نشر أحدث قواعد Firestore والواجهة على المشروع.`,
+          };
         }
-        return {
-          ok: false,
-          error:
-            'تم رفض تسجيل الطلب من قواعد الأمان (Firestore Rules). تأكد من نشر أحدث ملف firestore.rules على هذا المشروع.',
-        };
       }
       if (code === 'unavailable' || rawMessage.toLowerCase().includes('offline')) {
         return {
@@ -3139,8 +3439,15 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (cleanIdemKey) {
         inFlightOrderKeysRef.current.delete(cleanIdemKey);
       }
+      inFlightOrderFingerprintsRef.current.delete(orderFingerprint);
       try {
-        localStorage.removeItem(ORDER_SUBMIT_LOCK_KEY);
+        const lockRaw = localStorage.getItem(ORDER_SUBMIT_LOCK_KEY);
+        if (lockRaw) {
+          const parsed = JSON.parse(lockRaw) as { key?: string };
+          if (parsed.key === lockOwnerKey) {
+            localStorage.removeItem(ORDER_SUBMIT_LOCK_KEY);
+          }
+        }
       } catch {
         // Ignore storage errors
       }
@@ -3339,7 +3646,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       detailedAddress: string;
       landmark: string;
       notes: string;
-      items: Array<{ productId: string; quantity: number }>;
+      items: Array<{ productId: string; quantity: number; selectedSize?: string }>;
     },
     customerSecret?: string
   ) => {
@@ -3377,6 +3684,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       .filter((i) => i.quantity > 0)
       .map((i) => ({
         productId: i.productId,
+        selectedSize: i.selectedSize?.trim() || undefined,
         quantity: Math.max(1, Math.min(500, Math.floor(i.quantity))),
       }));
     if (validUpdates.length === 0) {
@@ -3385,7 +3693,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     const nextItems: OrderItem[] = order.items
       .map((oldItem) => {
-        const updated = validUpdates.find((u) => u.productId === oldItem.productId);
+        const updated = validUpdates.find((u) =>
+          u.selectedSize !== undefined
+            ? matchesOrderItemTarget(oldItem, u.productId, u.selectedSize)
+            : matchesOrderItemTarget(oldItem, u.productId)
+        );
         return updated ? { ...oldItem, quantity: updated.quantity } : null;
       })
       .filter((x): x is OrderItem => x !== null);
@@ -3592,7 +3904,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
     const effectiveSecret = isLegacyKeyless ? KEYLESS_TRACKING_SEED : rawSecret;
 
-    const targetItem = order.items.find((it) => it.productId === productId);
+    const targetItem = order.items.find((it) => matchesOrderItemTarget(it, productId));
     const subName = targetItem?.substitute?.productName ?? '';
     const actionId = `act-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const nextActionCount = (order.customerActionCount ?? 0) + 1;
@@ -3611,7 +3923,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       customerActionCount: nextActionCount,
       lastCustomerActionId: actionId,
       items: order.items.map((it) =>
-        it.productId === productId && it.substitute
+        matchesOrderItemTarget(it, productId) && it.substitute
           ? { ...it, substitute: { ...it.substitute, status: decision } }
           : it
       ),
@@ -4211,7 +4523,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           lastCustomerActionId:
             liveTracking?.lastCustomerActionId ?? freshOrder.lastCustomerActionId,
           items: freshOrder.items.map((it) =>
-            it.productId === targetProductId
+            matchesOrderItemTarget(it, targetProductId)
               ? {
                   ...it,
                   substitute: {
@@ -4261,7 +4573,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const saveProduct = async (
     product: Omit<Product, 'id' | 'createdAt' | 'requestCount'> & { id?: string }
-  ): Promise<{ ok: boolean; error?: string }> => {
+  ): Promise<{ ok: boolean; error?: string; productId?: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
     const mediaCheck = validateProductMediaSize(product.imageUrl, product.galleryImages);
@@ -4312,8 +4624,16 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       id,
       categoryId: cleanCategoryId,
       internalPrice: showOnStore ? realInternalPrice : 0,
-      unitOrSize: product.unitOrSize?.trim() || undefined,
-      details: product.details?.trim() || undefined,
+      unitOrSize: product.unitOrSize?.trim().slice(0, 80) || undefined,
+      brand: product.brand?.trim().slice(0, 100) || undefined,
+      subCategory: product.subCategory?.trim().slice(0, 100) || undefined,
+      seoTitle: product.seoTitle?.trim().slice(0, 160) || undefined,
+      seoDescription: product.seoDescription?.trim().slice(0, 320) || undefined,
+      imageAlt: product.imageAlt?.trim().slice(0, 180) || undefined,
+      requireSizeSelection: product.requireSizeSelection ? true : undefined,
+      catalogReviewStatus: product.catalogReviewStatus || undefined,
+      missingInfoNotes: product.missingInfoNotes?.trim().slice(0, 500) || undefined,
+      details: product.details?.trim().slice(0, 1200) || undefined,
       colorOptions: cleanColors && cleanColors.length > 0 ? cleanColors : undefined,
       sizeOptions: cleanSizes && cleanSizes.length > 0 ? cleanSizes : undefined,
       galleryImages: cleanGallery && cleanGallery.length > 0 ? cleanGallery : undefined,
@@ -4381,7 +4701,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         );
       }
 
-      return { ok: true };
+      return { ok: true, productId: id };
     } catch (err) {
       console.error('Failed saving product:', err);
       const classified = classifyFirebaseError(err);
@@ -4400,6 +4720,152 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         error: raw.includes('permission-denied')
           ? 'ليس لديك صلاحية حفظ أو تعديل هذا المنتج.'
           : 'تعذر حفظ المنتج حاليًا، يرجى التحقق من الصورة وحجمها ثم إعادة المحاولة.',
+      };
+    }
+  };
+
+  const stageConfirmedCatalogForReview = async (): Promise<{
+    ok: boolean;
+    addedCount?: number;
+    skippedCount?: number;
+    missingCategoryCount?: number;
+    temporarilyDeferredCount?: number;
+    error?: string;
+  }> => {
+    const actor = currentStaff;
+    if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    if (actor.role !== 'owner' && !actor.permissions.manageProducts) {
+      return {
+        ok: false,
+        error: 'ليس لديك صلاحية إدارة المنتجات لتجهيز قائمة المراجعة.',
+      };
+    }
+    if (categories.length === 0) {
+      return {
+        ok: false,
+        error: 'لا توجد أقسام متاحة حاليًا. يرجى تحميل أو إضافة الأقسام أولاً قبل تجهيز القائمة.',
+      };
+    }
+
+    const candidates = getMissingStagedProducts(
+      STAGED_CATALOG_UPDATES,
+      products,
+      TEMPORARILY_SKIPPED_STAGED_IDS
+    );
+    const temporarilyDeferredCount = STAGED_CATALOG_UPDATES.filter((item) =>
+      TEMPORARILY_SKIPPED_STAGED_IDS.has(item.id)
+    ).length;
+    const skippedCount = Math.max(
+      0,
+      STAGED_CATALOG_UPDATES.length - candidates.length - temporarilyDeferredCount
+    );
+
+    const validToAdd: Array<typeof STAGED_CATALOG_UPDATES[number]> = [];
+    let missingCategoryCount = 0;
+    for (const item of candidates) {
+      const resolvedCategoryId = resolveLiveCategoryId(item.categoryId, categories);
+      if (!resolvedCategoryId || !isValidCategoryId(resolvedCategoryId, categories)) {
+        missingCategoryCount += 1;
+        continue;
+      }
+      validToAdd.push({ ...item, categoryId: resolvedCategoryId });
+    }
+
+    if (validToAdd.length === 0) {
+      return {
+        ok: true,
+        addedCount: 0,
+        skippedCount,
+        missingCategoryCount,
+        temporarilyDeferredCount,
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const addedProducts: Product[] = [];
+    const addedPrices: Record<string, number> = {};
+
+    const syncCommittedState = () => {
+      if (addedProducts.length === 0) return;
+      setRawProducts((prev) => {
+        const existingIds = new Set(prev.map((p) => p.id));
+        const merged = [...addedProducts.filter((p) => !existingIds.has(p.id)), ...prev];
+        persistSnapshotToLocalCatalog({ products: merged });
+        return merged;
+      });
+      setPrivatePricingMap((prev) => ({ ...addedPrices, ...prev }));
+    };
+
+    try {
+      const CHUNK_SIZE = 20;
+      for (let i = 0; i < validToAdd.length; i += CHUNK_SIZE) {
+        const chunk = validToAdd.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+        const chunkProducts: Product[] = [];
+        const chunkPrices: Record<string, number> = {};
+        for (const item of chunk) {
+          const safeProd: Product = stripUndefined({
+            ...item,
+            isVisible: false,
+            catalogReviewStatus: 'needs_review',
+            internalPrice: 0,
+            stockQty: 0,
+            availability: 'غير متوفر',
+            imageUrl: undefined,
+            createdAt: nowIso,
+            requestCount: 0,
+          });
+          const priceEntry: ProductPriceEntry = {
+            id: safeProd.id,
+            internalPrice: 0,
+            updatedAt: nowIso,
+          };
+          batch.set(doc(db, 'products', safeProd.id), safeProd);
+          batch.set(doc(db, 'product_pricing', safeProd.id), priceEntry);
+          chunkProducts.push(safeProd);
+          chunkPrices[safeProd.id] = 0;
+        }
+        await batch.commit();
+        addedProducts.push(...chunkProducts);
+        Object.assign(addedPrices, chunkPrices);
+      }
+
+      syncCommittedState();
+      await touchCatalogUpdatedAt();
+
+      await writeAuditLog(
+        actor,
+        'تجهيز قائمة مراجعة الكتالوج',
+        `تم تجهيز ${addedProducts.length} صنفًا كمراجعة مخفية (تخطي ${skippedCount} مكرر، مؤجل مؤقتًا ${temporarilyDeferredCount}، أقسام ناقصة ${missingCategoryCount})`
+      );
+
+      return {
+        ok: true,
+        addedCount: addedProducts.length,
+        skippedCount,
+        missingCategoryCount,
+        temporarilyDeferredCount,
+      };
+    } catch (err) {
+      syncCommittedState();
+      console.error('stageConfirmedCatalogForReview error:', err);
+      const classified = classifyFirebaseError(err);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر تجهيز قائمة مراجعة المنتجات المؤكدة',
+        details: `${rawMessage} [path: products + product_pricing, committed: ${addedProducts.length}]`,
+      });
+      return {
+        ok: false,
+        addedCount: addedProducts.length,
+        skippedCount,
+        missingCategoryCount,
+        error:
+          classified.code === 'permission-denied'
+            ? 'تم رفض الكتابة بسبب قواعد صلاحيات Firestore الحالية (تأكد من تحديث قواعد Firestore ومن امتلاك الحساب صلاحية إدارة المنتجات).'
+            : classified.messageAr,
       };
     }
   };
@@ -4473,6 +4939,107 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     } finally {
       inFlightMissingKeysRef.current.delete(fingerprint);
+    }
+  };
+
+  const submitMissingProductRequestsBatch = async (payload: {
+    mode: MissingProductMode;
+    customerName?: string;
+    customerPhone?: string;
+    items: MissingProductBatchItemInput[];
+  }): Promise<{ ok: boolean; submittedCount?: number; error?: string }> => {
+    const validated = validateMissingProductBatch(payload.items, {
+      mode: payload.mode,
+      customerName: payload.customerName,
+      customerPhone: payload.customerPhone,
+    });
+    if (!validated.ok) {
+      return {
+        ok: false,
+        error: 'error' in validated ? validated.error : 'بيانات الاقتراحات غير مكتملة.',
+      };
+    }
+
+    const total = validated.validatedItems.length;
+    const fingerprints: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const item = validated.validatedItems[i];
+      const fp = computeMissingProductFingerprint(
+        item.normalizedName,
+        payload.mode,
+        validated.phoneClean
+      );
+      if (inFlightMissingKeysRef.current.has(fp)) {
+        return {
+          ok: false,
+          error: `جاري إرسال «${item.cleanName}» حاليًا، يرجى الانتظار لحظات...`,
+        };
+      }
+      if (hasRecentMissingSubmission(fp)) {
+        return {
+          ok: false,
+          error: `تم استلام اقتراح/طلب «${item.cleanName}» قبل قليل بالفعل — لا حاجة لإعادة إرساله.`,
+        };
+      }
+      fingerprints.push(fp);
+    }
+
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const batchId = `mb${nowMs.toString(36)}${Math.floor(10 + Math.random() * 89)}`;
+    const batch = writeBatch(db);
+
+    validated.validatedItems.forEach((item, idx) => {
+      const id = `mpr-${nowMs}-${idx}-${Math.floor(100 + Math.random() * 899)}`;
+      const notesWithBatch =
+        total > 1
+          ? appendSuggestionBatchMarker(item.combinedNotes, {
+              batchId,
+              index: idx + 1,
+              total,
+            })
+          : item.combinedNotes;
+      const entry = stripUndefined({
+        id,
+        productName: item.cleanName,
+        normalizedName: item.normalizedName,
+        mode: payload.mode,
+        unitOrSize: item.unitOrSize,
+        customerName: validated.customerName,
+        customerPhone: validated.phoneClean || undefined,
+        notes: notesWithBatch,
+        imageUrl: sanitizeImageForFirestore(item.imageUrl),
+        status: 'جديد' as const,
+        occurrenceCount: 1,
+        createdAt: nowIso,
+        serverCreatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, 'missing_product_requests', id), entry);
+    });
+
+    fingerprints.forEach((fp) => inFlightMissingKeysRef.current.add(fp));
+    try {
+      await batch.commit();
+      fingerprints.forEach((fp) => recordRecentMissingSubmission(fp));
+      return { ok: true, submittedCount: total };
+    } catch (err) {
+      console.error('submitMissingProductRequestsBatch error:', err);
+      const classified = classifyFirebaseError(err);
+      recordAppError({
+        source: 'firestore',
+        code: classified.code,
+        messageAr: 'تعذر إرسال قائمة اقتراحات/طلبات المنتجات',
+        details: err instanceof Error ? err.message : String(err),
+      });
+      return {
+        ok: false,
+        error:
+          classified.reason === 'offline' || classified.reason === 'quota_exceeded'
+            ? classified.messageAr
+            : 'تعذر إرسال القائمة حاليًا، يرجى التحقق من حجم الصور المرفقة أو اتصال الإنترنت والمحاولة مرة أخرى.',
+      };
+    } finally {
+      fingerprints.forEach((fp) => inFlightMissingKeysRef.current.delete(fp));
     }
   };
 
@@ -6921,6 +7488,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         dismissedNotificationIds,
         currentView,
         setCurrentView,
+        activeAdminSection,
+        setActiveAdminSection,
         currentStaff,
         authReady,
         authError,
@@ -6928,7 +7497,22 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         primaryOwnerUid,
         isCloudLoading,
         isBannersReady,
+        isOffline,
+        isUsingCachedData,
+        lastSyncedAt,
         refreshStorefrontCatalog,
+        hasMoreOrders,
+        loadMoreOrders,
+        hasMoreAuditLog,
+        loadMoreAuditLog,
+        hasMorePriceStockLogs,
+        loadMorePriceStockLogs,
+        hasMoreComplaints,
+        loadMoreComplaints,
+        hasMoreReturnRequests,
+        loadMoreReturnRequests,
+        hasMoreMissingRequests,
+        loadMoreMissingRequests,
         notifications,
         unreadNotificationsCount,
         backupSnapshots,
@@ -6965,8 +7549,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         updateOrderItemsAndFeeByStaff,
         proposeSubstituteItem,
         saveProduct,
+        stageConfirmedCatalogForReview,
         deleteProduct,
         submitMissingProductRequest,
+        submitMissingProductRequestsBatch,
         updateMissingProductStatus,
         deleteMissingProductRequest,
         submitStockAlert,
