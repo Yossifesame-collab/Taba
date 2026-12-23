@@ -15,7 +15,6 @@ import {
   doc,
   getDoc,
   getDocs,
-  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -62,6 +61,7 @@ import {
   createStaffAuthCredential,
   db,
   getDocWithRetry,
+  getDocsWithRetry,
   handleFirestoreError,
   isTransientFirestoreOfflineError,
   OperationType,
@@ -113,6 +113,7 @@ import {
   normalizeTrackingSecret,
 } from '../utils/crypto';
 import { sanitizeImageForFirestore, validateProductMediaSize } from '../utils/imageProcessor';
+import { sanitizeOrderQuantity } from '../components/QuantityControl';
 import {
   mergeSettingsWithDefaults,
   normalizeBannerCopy,
@@ -672,6 +673,32 @@ function saveCachedCatalog(catalog: CachedStoreCatalog): void {
   try {
     localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(catalog));
   } catch {
+    // Pass 1: preserve main product imageUrl for all products while trimming galleryImages & inline banner/logo data URLs
+    try {
+      const keepMainProductImages: CachedStoreCatalog = {
+        ...catalog,
+        products: catalog.products.map((p) =>
+          p.galleryImages && p.galleryImages.length > 0
+            ? {
+                ...p,
+                galleryImages: p.galleryImages.filter((g) => !g.startsWith('data:')),
+              }
+            : p
+        ),
+        banners: catalog.banners.map((b) =>
+          b.imageUrl?.startsWith('data:') ? { ...b, imageUrl: undefined } : b
+        ),
+        settings:
+          catalog.settings.brandLogoUrl?.startsWith('data:')
+            ? { ...catalog.settings, brandLogoUrl: INITIAL_SETTINGS.brandLogoUrl }
+            : catalog.settings,
+      };
+      localStorage.setItem(CATALOG_CACHE_KEY, JSON.stringify(keepMainProductImages));
+      return;
+    } catch {
+      // Fall through to Pass 2
+    }
+    // Pass 2: last resort — strip inline data: imageUrl so catalog metadata still caches cleanly
     try {
       const compact: CachedStoreCatalog = {
         ...catalog,
@@ -1639,7 +1666,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       // Always read live settings + banners directly from server so phone & banner edits/deletes propagate immediately
       const [settingsSnap, banSnap] = await Promise.all([
         getDocWithRetry(doc(db, 'settings', 'store'), 2, true),
-        getDocsFromServer(collection(db, 'banners')),
+        getDocsWithRetry(collection(db, 'banners'), 2, true),
       ]);
 
       let remoteSettings = settingsRef.current;
@@ -1694,11 +1721,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       lastCatalogCheckAtRef.current = syncedNow;
       const [catSnap, prodSnap, zoneSnap, faqSnap, revSnap] = await Promise.all([
-        getDocsFromServer(collection(db, 'categories')),
-        getDocsFromServer(collection(db, 'products')),
-        getDocsFromServer(collection(db, 'zones')),
-        getDocsFromServer(collection(db, 'faqs')),
-        getDocsFromServer(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120))),
+        getDocs(collection(db, 'categories')),
+        getDocs(collection(db, 'products')),
+        getDocs(collection(db, 'zones')),
+        getDocs(collection(db, 'faqs')),
+        getDocs(query(collection(db, 'reviews'), where('status', '==', 'approved'), limit(120))),
       ]);
 
       const nextCats = !catSnap.empty
@@ -2871,6 +2898,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ) => {
     const prod = products.find((p) => p.id === productId);
     if (!prod || prod.availability === 'غير متوفر') return;
+    const safeQty = sanitizeOrderQuantity(qty);
     const selColor = variant?.selectedColor?.trim() || undefined;
     const selSize = variant?.selectedSize?.trim() || undefined;
     const delta = variant?.unitPriceDelta ?? 0;
@@ -2879,14 +2907,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return existing
         ? prev.map((c) =>
             matchesCartEntry(c, productId, selColor, selSize)
-              ? { ...c, quantity: c.quantity + qty, unitPriceDelta: delta || c.unitPriceDelta }
+              ? {
+                  ...c,
+                  quantity: sanitizeOrderQuantity(c.quantity + safeQty),
+                  unitPriceDelta: delta || c.unitPriceDelta,
+                }
               : c
           )
         : [
             ...prev,
             {
               productId,
-              quantity: qty,
+              quantity: safeQty,
               ...(selColor ? { selectedColor: selColor } : {}),
               ...(selSize ? { selectedSize: selSize } : {}),
               ...(delta ? { unitPriceDelta: delta } : {}),
@@ -2901,15 +2933,16 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     selectedColor?: string,
     selectedSize?: string
   ) => {
-    if (qty <= 0) {
+    if (!Number.isFinite(qty) || qty <= 0) {
       setCart((prev) =>
         prev.filter((c) => !matchesCartEntry(c, productId, selectedColor, selectedSize))
       );
       return;
     }
+    const safeQty = sanitizeOrderQuantity(qty);
     setCart((prev) =>
       prev.map((c) =>
-        matchesCartEntry(c, productId, selectedColor, selectedSize) ? { ...c, quantity: qty } : c
+        matchesCartEntry(c, productId, selectedColor, selectedSize) ? { ...c, quantity: safeQty } : c
       )
     );
   };
@@ -4576,6 +4609,13 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ): Promise<{ ok: boolean; error?: string; productId?: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    if (product.imageUrl && product.imageUrl.length > 590000) {
+      return {
+        ok: false,
+        error:
+          'حجم الصورة الرئيسية يتجاوز الحد المسموح لقاعدة البيانات (590KB). يرجى اختيار صورة أصغر حجمًا.',
+      };
+    }
     const mediaCheck = validateProductMediaSize(product.imageUrl, product.galleryImages);
     if (!mediaCheck.ok) {
       return { ok: false, error: mediaCheck.error };

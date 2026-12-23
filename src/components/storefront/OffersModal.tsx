@@ -3,7 +3,10 @@ import { Clock, Eye, Flame, ShoppingBag, Tag, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
-import { isProductPublishedToStorefront } from '../../utils/productVariants';
+import {
+  getProductPrimaryImage,
+  isProductPublishedToStorefront,
+} from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 
 interface OffersModalProps {
@@ -209,7 +212,7 @@ export const OffersModal: React.FC<OffersModalProps> = ({
                         >
                           <ProductVisual
                             visualKind={prod.visualKind}
-                            imageUrl={prod.imageUrl}
+                            imageUrl={getProductPrimaryImage(prod)}
                             alt={prod.name}
                             fit="contain"
                           />

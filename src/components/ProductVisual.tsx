@@ -16,22 +16,37 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
   className = '',
   fit = 'contain',
 }) => {
+  const [retryCount, setRetryCount] = useState(0);
   const [hasError, setHasError] = useState(false);
+
+  const normalizedUrl = (imageUrl || '').trim();
+  const isRemoteHttp = /^https?:\/\//i.test(normalizedUrl);
 
   useEffect(() => {
     setHasError(false);
-  }, [imageUrl]);
+    setRetryCount(0);
+  }, [normalizedUrl]);
 
-  if (imageUrl && !hasError) {
+  if (normalizedUrl && !hasError) {
+    const srcToRender =
+      retryCount > 0 && isRemoteHttp
+        ? `${normalizedUrl}${normalizedUrl.includes('?') ? '&' : '?'}r=${retryCount}`
+        : normalizedUrl;
     const objectClass = fit === 'cover' ? 'object-cover' : 'object-contain p-1.5';
     return (
       <img
-        src={imageUrl}
+        src={srcToRender}
         alt={alt}
         loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setHasError(true)}
+        onError={() => {
+          if (isRemoteHttp && retryCount === 0) {
+            setRetryCount(1);
+          } else {
+            setHasError(true);
+          }
+        }}
         className={`w-full h-full ${objectClass} ${className}`}
       />
     );

@@ -43,6 +43,14 @@ import { resolveSiteTheme } from '../../utils/themePresets';
 import { isProductPublishedToStorefront } from '../../utils/productVariants';
 import { getSmartAlternatives, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
+import {
+  buildDynamicCanonicalUrl,
+  DEFAULT_GOOGLE_MAPS_URL,
+  DEFAULT_SEO_DESCRIPTION,
+  DEFAULT_SEO_TITLE,
+  GOOGLE_MAPS_EMBED_URL,
+  STORE_CONFIRMED_ADDRESS,
+} from '../../utils/seo';
 import { BannerCarousel } from './BannerCarousel';
 import { InfoHubTab } from './InfoHubModal';
 import { ProductCard } from './ProductCard';
@@ -192,33 +200,95 @@ export const StorefrontPage: React.FC = () => {
   const openFullProductPage = (prod: Product) => {
     setSelectedProduct(null);
     setActiveFullProduct(prod);
-    if (window.location.hash !== `#product-${prod.id}`) {
-      window.history.replaceState(null, '', `#product-${prod.id}`);
+    const nextUrl = `/?product=${encodeURIComponent(prod.id)}`;
+    if (window.location.search !== `?product=${encodeURIComponent(prod.id)}`) {
+      window.history.replaceState(null, '', nextUrl);
     }
   };
 
   const closeFullProductPage = () => {
     setActiveFullProduct(null);
-    if (window.location.hash.startsWith('#product-')) {
-      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('product') || window.location.hash.startsWith('#product-')) {
+      params.delete('product');
+      const qs = params.toString();
+      window.history.replaceState(null, '', window.location.pathname + (qs ? `?${qs}` : ''));
     }
   };
 
   useEffect(() => {
-    const openProductFromHash = () => {
+    const syncRouteFromUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      const queryProdId = params.get('product');
+      const queryCatId = params.get('category');
+      const queryPage = params.get('page');
+
+      if (queryCatId && categories.some((c) => c.id === queryCatId)) {
+        setSelectedCategoryId(queryCatId);
+      }
+      if (queryPage === 'about') {
+        setInfoHubState({ open: true, tab: 'about' });
+      } else if (queryPage === 'contact') {
+        setInfoHubState({ open: true, tab: 'about' });
+      }
+
       const hash = window.location.hash;
-      if (hash.startsWith('#product-')) {
-        const prodId = hash.slice('#product-'.length);
-        const match = products.find((p) => p.id === prodId && isProductPublishedToStorefront(p));
+      const hashProdId = hash.startsWith('#product-') ? hash.slice('#product-'.length) : null;
+      const targetProdId = queryProdId || hashProdId;
+      if (targetProdId) {
+        const match = products.find(
+          (p) => p.id === targetProdId && isProductPublishedToStorefront(p)
+        );
         if (match) {
           setActiveFullProduct(match);
         }
       }
     };
-    openProductFromHash();
-    window.addEventListener('hashchange', openProductFromHash);
-    return () => window.removeEventListener('hashchange', openProductFromHash);
-  }, [products]);
+    syncRouteFromUrl();
+    window.addEventListener('hashchange', syncRouteFromUrl);
+    window.addEventListener('popstate', syncRouteFromUrl);
+    return () => {
+      window.removeEventListener('hashchange', syncRouteFromUrl);
+      window.removeEventListener('popstate', syncRouteFromUrl);
+    };
+  }, [products, categories]);
+
+  useEffect(() => {
+    const activeCat =
+      selectedCategoryId !== 'all'
+        ? categories.find((c) => c.id === selectedCategoryId)
+        : undefined;
+    const isAboutOpen = infoHubState.open && infoHubState.tab === 'about';
+    const nextTitle = activeFullProduct
+      ? activeFullProduct.seoTitle || `${activeFullProduct.name} | معرض طابا القناطر الخيرية`
+      : activeCat
+      ? `${activeCat.name} | معرض طابا القناطر الخيرية`
+      : isAboutOpen
+      ? 'عن معرض طابا والعنوان | القناطر الخيرية'
+      : DEFAULT_SEO_TITLE;
+
+    const nextDesc = activeFullProduct
+      ? activeFullProduct.seoDescription ||
+        `${activeFullProduct.name} متوفر في معرض طابا القناطر الخيرية — ${activeFullProduct.shortDescription}`.slice(
+          0,
+          160
+        )
+      : activeCat
+      ? `تصفح قسم ${activeCat.name} في موقع معرض طابا القناطر الخيرية — جودة مضمونة وتوصيل سريع.`
+      : DEFAULT_SEO_DESCRIPTION;
+
+    const nextCanonical = buildDynamicCanonicalUrl({
+      productId: activeFullProduct?.id,
+      categoryId: !activeFullProduct && activeCat ? activeCat.id : undefined,
+      page: !activeFullProduct && !activeCat && isAboutOpen ? 'about' : null,
+    });
+
+    document.title = nextTitle;
+    const descMeta = document.querySelector('meta[name="description"]');
+    if (descMeta) descMeta.setAttribute('content', nextDesc);
+    const canonicalLink = document.querySelector('link[rel="canonical"]');
+    if (canonicalLink) canonicalLink.setAttribute('href', nextCanonical);
+  }, [activeFullProduct, selectedCategoryId, categories, infoHubState.open, infoHubState.tab]);
 
   const visibleProducts = useMemo(
     () => products.filter((p) => isProductPublishedToStorefront(p)),
@@ -1164,6 +1234,53 @@ export const StorefrontPage: React.FC = () => {
                   </div>
                 </div>
               ))}
+            </div>
+
+            {/* Verified Store Location & Embedded Google Map */}
+            <div className={`mt-5 ${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] overflow-hidden shadow-[0_6px_18px_rgba(20,45,90,0.045)] grid grid-cols-1 lg:grid-cols-12`}>
+              <div className="lg:col-span-5 p-5 sm:p-6 flex flex-col justify-center gap-3">
+                <div className="inline-flex items-center gap-2 text-xs font-extrabold text-[#d9273e]">
+                  <MapPin className="w-4 h-4 shrink-0" />
+                  <span>عنوان معرض طابا على الخريطة</span>
+                </div>
+                <h4 className="text-lg font-extrabold text-[#17243e] dark:text-white">
+                  معرض طابا — {settings.storeLocation || STORE_CONFIRMED_ADDRESS}
+                </h4>
+                <p className="text-xs sm:text-sm text-[#69758d] dark:text-[#9aa8c7] leading-relaxed">
+                  نسعد بزيارتكم في مقر المعرض في {STORE_CONFIRMED_ADDRESS}. مواعيد العمل والطلبات: {settings.dailyOrderHours}.
+                </p>
+                <div className="text-xs font-bold text-[#17243e] dark:text-slate-200 tabular-nums">
+                  الهاتف والواتساب: {settings.whatsappNumber}
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <a
+                    href={settings.socialLinks.googleMapsUrl || DEFAULT_GOOGLE_MAPS_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-bold transition-colors"
+                  >
+                    <MapPin className="w-4 h-4" />
+                    <span>فتح الاتجاهات على خرائط Google</span>
+                  </a>
+                  <a
+                    href={`tel:${settings.whatsappNumber}`}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl border border-slate-200 dark:border-[#29365a] text-[#0b347e] dark:text-blue-300 text-xs sm:text-sm font-bold hover:bg-slate-50 dark:hover:bg-[#1c2847]"
+                  >
+                    <Phone className="w-4 h-4" />
+                    <span className="tabular-nums">اتصال: {settings.whatsappNumber}</span>
+                  </a>
+                </div>
+              </div>
+              <div className="lg:col-span-7 min-h-[240px] sm:min-h-[270px] bg-slate-100 dark:bg-[#0d1424]">
+                <iframe
+                  title="خريطة موقع معرض طابا القناطر الخيرية"
+                  src={GOOGLE_MAPS_EMBED_URL}
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                  className="w-full h-full min-h-[240px] sm:min-h-[270px] border-0"
+                  allowFullScreen
+                />
+              </div>
             </div>
           </section>
         )}

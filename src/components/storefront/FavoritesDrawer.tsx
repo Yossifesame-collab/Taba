@@ -3,6 +3,7 @@ import { Heart, ShoppingBag, Trash2, X } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { ProductVisual } from '../ProductVisual';
+import { getProductPrimaryImage } from '../../utils/productVariants';
 
 interface FavoritesDrawerProps {
   isOpen: boolean;
@@ -110,7 +111,7 @@ export const FavoritesDrawer: React.FC<FavoritesDrawerProps> = ({
                 >
                   <ProductVisual
                     visualKind={prod.visualKind}
-                    imageUrl={prod.imageUrl}
+                    imageUrl={getProductPrimaryImage(prod)}
                     alt={prod.name}
                   />
                 </div>

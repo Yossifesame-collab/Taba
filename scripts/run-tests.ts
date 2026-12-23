@@ -51,6 +51,12 @@ import {
   shouldRevalidateLiveMeta,
 } from '../src/utils/cacheFreshness';
 import { TABA_WHATSAPP_INTL, TABA_WHATSAPP_LOCAL } from '../src/utils/whatsapp';
+import { normalizeQuantityInput, sanitizeOrderQuantity } from '../src/components/QuantityControl';
+import {
+  buildDynamicCanonicalUrl,
+  buildSitemapXml,
+  GOOGLE_MAPS_EMBED_URL,
+} from '../src/utils/seo';
 import {
   STANDARD_BAG_SIZE_OPTIONS,
   TEMPORARILY_SKIPPED_STAGED_IDS,
@@ -58,6 +64,7 @@ import {
   filterAndSortAdminProducts,
   formatProductSizeSummary,
   getMissingStagedProducts,
+  getProductPrimaryImage,
   getOrderItemKey,
   getSizeSelectorLabel,
   isBagOrSackCandidate,
@@ -1157,21 +1164,25 @@ async function main() {
       path.resolve(process.cwd(), 'src/components/admin/AdminMissingAndFeedback.tsx'),
       'utf8'
     );
-    assert.ok(adminMissingSrc.includes('تأكيد'), 'Admin suggestions must include تأكيد button');
+    assert.ok(adminMissingSrc.includes('مراجعة واعتماد'), 'Admin suggestions must include مراجعة واعتماد button');
     assert.ok(adminMissingSrc.includes('تعديل'), 'Admin suggestions must include تعديل button');
     assert.ok(
-      adminMissingSrc.includes('handleInstantConfirmPublish(req)'),
-      'تأكيد button must directly trigger instant publish'
+      !adminMissingSrc.includes('handleInstantConfirmPublish'),
+      'Admin suggestions must NOT allow one-click instant publish without review'
     );
     assert.ok(
-      !adminMissingSrc.includes('handleConfirmForPrep'),
-      'تأكيد button must NOT route to قيد المراجعة prep handler'
+      adminMissingSrc.includes('publishConfirmChecked'),
+      'Admin suggestions edit modal must require explicit review confirmation checkbox before publishing'
+    );
+    assert.ok(
+      adminMissingSrc.includes('openEditModal(req)'),
+      'مراجعة واعتماد button must open review modal'
     );
     assert.ok(
       adminMissingSrc.includes('حفظ كمسودة مخفية'),
       'Admin suggestions edit modal must include حفظ كمسودة مخفية button'
     );
-    assert.ok(adminMissingSrc.includes('نشر'), 'Admin suggestions edit modal must include explicit نشر button');
+    assert.ok(adminMissingSrc.includes('اعتماد ونشر'), 'Admin suggestions edit modal must include explicit اعتماد ونشر button');
     assert.ok(!adminMissingSrc.includes('window.open('), 'Must not use window.open');
     assert.ok(!adminMissingSrc.includes('window.alert('), 'Must not use window.alert');
 
@@ -1182,7 +1193,7 @@ async function main() {
       'firestore.rules must not be modified with a new status enum'
     );
 
-    console.log('[PASS] 15. Production category resolution, deferred prod-stg-oxi-auto, & instant-publish suggestions workflow verified.');
+    console.log('[PASS] 15. Production category resolution, deferred prod-stg-oxi-auto, & safe review-before-publish suggestions workflow verified.');
   }
 
   // 16. Multi-product order fingerprinting, size/weight visibility, admin filtering/sorting & multi-product suggestions batch
@@ -1793,7 +1804,7 @@ async function main() {
 
     // UI offline/stale notice & SW cleanup wiring
     assert.ok(ctxSrc.includes('unregisterLegacyServiceWorkers()'), 'Legacy SW cleanup must run on boot');
-    assert.ok(ctxSrc.includes('getDocsFromServer(collection(db, \'banners\'))'), 'Banners must always fetch fresh from server');
+    assert.ok(ctxSrc.includes("getDocsWithRetry(collection(db, 'banners'), 2, true)"), 'Banners must always fetch fresh from server with retry');
     assert.ok(ctxSrc.includes('getDocWithRetry(doc(db, \'settings\', \'store\'), 2, true)'), 'Settings must always fetch fresh from server');
     assert.ok(ctxSrc.includes("window.addEventListener('offline', onOffline)"), 'Offline event listener must be wired');
     assert.ok(ctxSrc.includes("window.addEventListener('pageshow', onPageShow)"), 'bfcache pageshow listener must be wired');
@@ -1837,6 +1848,227 @@ async function main() {
     assert.equal(JSON.parse(mockStorage.get('taba_my_orders_v1')!).length, 1);
 
     console.log('[PASS] 19. Stale cache fix (fresh, returning, empty banners, offline->online recovery, protected user data & hosting headers) verified.');
+  }
+
+  // 20. Quantity typing, safe suggestion review, newest-first orders, product image persistence, branded banners, SEO sitemap & Google Maps
+  {
+    // Quantity normalization & clamping
+    assert.equal(normalizeQuantityInput('5'), 5);
+    assert.equal(normalizeQuantityInput('١٢'), 12, 'Arabic-Indic digits must normalize');
+    assert.equal(normalizeQuantityInput('۰۳'), 3, 'Extended Arabic-Indic digits must normalize');
+    assert.equal(normalizeQuantityInput('0'), 1, 'Zero must clamp to min 1');
+    assert.equal(normalizeQuantityInput('-7'), 7, 'Sign stripped safely or clamped');
+    assert.equal(normalizeQuantityInput('abc', 4), 4, 'Non-numeric input falls back safely');
+    assert.equal(normalizeQuantityInput('', 2), 2, 'Empty input falls back safely');
+    assert.equal(normalizeQuantityInput('999'), 500, 'Values above 500 clamp to 500');
+    assert.equal(sanitizeOrderQuantity(0), 1);
+    assert.equal(sanitizeOrderQuantity(-5), 1);
+    assert.equal(sanitizeOrderQuantity(Number.NaN), 1);
+    assert.equal(sanitizeOrderQuantity(3.9), 3);
+    assert.equal(sanitizeOrderQuantity(750), 500);
+
+    // QuantityControl wired in all 3 ordering surfaces
+    for (const rel of [
+      'src/components/storefront/ProductFullPage.tsx',
+      'src/components/storefront/ProductDetailModal.tsx',
+      'src/components/storefront/CartDrawer.tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.ok(src.includes('<QuantityControl'), `${rel} must render <QuantityControl />`);
+    }
+
+    // AdminOrders newest-first explicit timestamp sorting, dedicated full-page details & RBAC
+    const adminOrdersSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminOrders.tsx'), 'utf8');
+    assert.ok(adminOrdersSrc.includes("useState<'newest' | 'oldest'>('newest')"), 'AdminOrders must default to newest-first');
+    assert.ok(adminOrdersSrc.includes('getOrderTimeMs(b) - getOrderTimeMs(a)'), 'AdminOrders must sort explicitly by timestamp');
+    assert.ok(adminOrdersSrc.includes('الأحدث أولًا') && adminOrdersSrc.includes('الأقدم أولًا'), 'AdminOrders must expose sort dropdown');
+    assert.ok(adminOrdersSrc.includes('new Date(ord.createdAt).toLocaleString'), 'Order cards must display date/time');
+    assert.ok(adminOrdersSrc.includes('openOrderPage(ord.id)'), 'Clicking an order must open dedicated full-page view');
+    assert.ok(adminOrdersSrc.includes('العودة إلى قائمة الطلبات'), 'Dedicated order view must include back button');
+    assert.ok(adminOrdersSrc.includes('canAccessOrders'), 'Dedicated order view must enforce staff permission check');
+    assert.ok(!adminOrdersSrc.includes('submitOrder('), 'Opening order details must never submit or duplicate an order');
+    assert.ok(adminOrdersSrc.includes('ملخص الحساب الداخلي'), 'Dedicated order view must show full summary above the fold');
+
+    // Primary product image fallback (fixes products uploaded into galleryImages only)
+    assert.equal(
+      getProductPrimaryImage({ imageUrl: 'https://example.com/a.webp', galleryImages: ['data:image/jpeg;base64,BBB'] }),
+      'https://example.com/a.webp'
+    );
+    assert.equal(
+      getProductPrimaryImage({ imageUrl: undefined, galleryImages: ['data:image/jpeg;base64,BBB'] }),
+      'data:image/jpeg;base64,BBB'
+    );
+    assert.equal(
+      getProductPrimaryImage({ imageUrl: '   ', galleryImages: ['  ', 'https://example.com/gal.webp'] }),
+      'https://example.com/gal.webp'
+    );
+    assert.equal(getProductPrimaryImage({ imageUrl: '', galleryImages: [] }), undefined);
+    for (const rel of [
+      'src/components/storefront/ProductCard.tsx',
+      'src/components/storefront/ProductDetailModal.tsx',
+      'src/components/storefront/CartDrawer.tsx',
+      'src/components/storefront/FavoritesDrawer.tsx',
+      'src/components/storefront/OffersModal.tsx',
+      'src/components/storefront/StoreHeader.tsx',
+    ]) {
+      const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+      assert.ok(src.includes('getProductPrimaryImage('), `${rel} must use getProductPrimaryImage()`);
+    }
+    const adminProdsSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminProducts.tsx'), 'utf8');
+    assert.ok(adminProdsSrc.includes('if (!imageUrl)'), 'AdminProducts must auto-promote first gallery image when main imageUrl is empty');
+
+    // Image persistence & oversized rejection & startup long-polling burst reduction
+    const ctxSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+    assert.ok(ctxSrc.includes('keepMainProductImages'), 'saveCachedCatalog must preserve main product images on Pass 1 quota fallback');
+    assert.ok(ctxSrc.includes('product.imageUrl.length > 590000'), 'saveProduct must reject oversized main image instead of silently dropping it');
+    assert.ok(ctxSrc.includes("getDocs(collection(db, 'products'))"), 'Catalog fetch must use getDocs to avoid 7-way forced server burst in iframe');
+
+    // 4 branded luxury banner assets exist on disk & BannerCarousel renders BrandLogo + 3-day offer pill
+    for (const filename of [
+      'taba-banner-welcome.jpg',
+      'taba-banner-offers-3days.jpg',
+      'taba-banner-essentials.jpg',
+      'taba-banner-delivery.jpg',
+    ]) {
+      const fullPath = path.join(ROOT, 'public/assets/banners', filename);
+      assert.ok(fs.existsSync(fullPath), `Banner asset missing: ${filename}`);
+      assert.ok(fs.statSync(fullPath).size > 20_000, `Banner asset unexpectedly small: ${filename}`);
+    }
+    const carouselSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/BannerCarousel.tsx'), 'utf8');
+    assert.ok(carouselSrc.includes('<BrandLogo'), 'BannerCarousel must render TABA BrandLogo on banners');
+    assert.ok(carouselSrc.includes('3 أيام فقط'), 'BannerCarousel must clearly state 3-day offer duration');
+    assert.ok(carouselSrc.includes('onError'), 'BannerCarousel must gracefully handle image load failures');
+
+    // Dynamic sitemap.xml filtering & escaping
+    const sitemapXml = buildSitemapXml({
+      categories: [
+        { id: 'cat-vis', name: 'ورقيات', iconKey: 'tissue', sortOrder: 1 },
+        { id: 'cat-admin', name: 'إدارة', iconKey: 'tissue', sortOrder: 2 },
+      ],
+      products: [
+        {
+          id: 'prod-ok',
+          name: 'مناديل & ممتازة',
+          shortDescription: '',
+          categoryId: 'cat-vis',
+          availability: 'متوفر',
+          stockQty: 5,
+          lowStockThreshold: 2,
+          internalPrice: 10,
+          isNew: false,
+          isOffer: false,
+          isFeaturedPick: false,
+          requestCount: 0,
+          isVisible: true,
+          catalogReviewStatus: 'approved',
+          visualKind: 'tissue',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+        {
+          id: 'prod-hidden',
+          name: 'مخفي',
+          shortDescription: '',
+          categoryId: 'cat-vis',
+          availability: 'متوفر',
+          stockQty: 5,
+          lowStockThreshold: 2,
+          internalPrice: 10,
+          isNew: false,
+          isOffer: false,
+          isFeaturedPick: false,
+          requestCount: 0,
+          isVisible: false,
+          catalogReviewStatus: 'approved',
+          visualKind: 'tissue',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+        {
+          id: 'prod-review',
+          name: 'مراجعة',
+          shortDescription: '',
+          categoryId: 'cat-vis',
+          availability: 'متوفر',
+          stockQty: 5,
+          lowStockThreshold: 2,
+          internalPrice: 10,
+          isNew: false,
+          isOffer: false,
+          isFeaturedPick: false,
+          requestCount: 0,
+          isVisible: true,
+          catalogReviewStatus: 'needs_review',
+          visualKind: 'tissue',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+        {
+          id: 'prod-oos',
+          name: 'نافد',
+          shortDescription: '',
+          categoryId: 'cat-vis',
+          availability: 'غير متوفر',
+          stockQty: 0,
+          lowStockThreshold: 2,
+          internalPrice: 10,
+          isNew: false,
+          isOffer: false,
+          isFeaturedPick: false,
+          requestCount: 0,
+          isVisible: true,
+          catalogReviewStatus: 'approved',
+          visualKind: 'tissue',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+        {
+          id: 'prod-admin-leak',
+          name: 'تسريب',
+          shortDescription: '',
+          categoryId: 'cat-vis',
+          availability: 'متوفر',
+          stockQty: 5,
+          lowStockThreshold: 2,
+          internalPrice: 10,
+          isNew: false,
+          isOffer: false,
+          isFeaturedPick: false,
+          requestCount: 0,
+          isVisible: true,
+          catalogReviewStatus: 'approved',
+          visualKind: 'tissue',
+          createdAt: '2026-12-20T00:00:00.000Z',
+        },
+      ],
+      nowIso: '2026-12-23T00:00:00.000Z',
+    });
+    assert.ok(sitemapXml.startsWith('<?xml version="1.0" encoding="UTF-8"?>'));
+    assert.ok(sitemapXml.includes('<loc>https://taba-store.com/</loc>'));
+    assert.ok(sitemapXml.includes('<loc>https://taba-store.com/?page=about</loc>'));
+    assert.ok(sitemapXml.includes('<loc>https://taba-store.com/?page=contact</loc>'));
+    assert.ok(sitemapXml.includes('?category=cat-vis'));
+    assert.ok(sitemapXml.includes('?product=prod-ok'));
+    assert.ok(!sitemapXml.includes('cat-admin'), 'Admin-like category id must be excluded');
+    assert.ok(!sitemapXml.includes('prod-hidden'), 'Unpublished product must be excluded');
+    assert.ok(!sitemapXml.includes('prod-review'), 'needs_review product must be excluded');
+    assert.ok(!sitemapXml.includes('prod-oos'), 'Out-of-stock product must be excluded');
+    assert.ok(!sitemapXml.includes('admin'), 'Admin URLs must never appear in sitemap');
+    assert.equal(buildDynamicCanonicalUrl({ productId: 'prod-ok' }), 'https://taba-store.com/?product=prod-ok');
+
+    // robots.txt, index.html SEO & Google Maps embed checks
+    const robotsTxt = fs.readFileSync(path.join(ROOT, 'public/robots.txt'), 'utf8');
+    assert.ok(robotsTxt.includes('Sitemap: https://taba-store.com/sitemap.xml'));
+    assert.ok(robotsTxt.includes('Disallow: /admin'));
+
+    const indexHtml = fs.readFileSync(path.join(ROOT, 'index.html'), 'utf8');
+    for (const kw of ['معرض طابا', 'موقع معرض طابا', 'عنوان معرض طابا', 'معرض طابا القناطر الخيرية', '+201092094458']) {
+      assert.ok(indexHtml.includes(kw), `index.html missing SEO keyword/phone: ${kw}`);
+    }
+
+    const storeSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/StorefrontPage.tsx'), 'utf8');
+    const infoHubSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/InfoHubModal.tsx'), 'utf8');
+    assert.ok(GOOGLE_MAPS_EMBED_URL.includes('maps.google.com/maps'));
+    assert.ok(storeSrc.includes('GOOGLE_MAPS_EMBED_URL') && storeSrc.includes('فتح الاتجاهات على خرائط Google'));
+    assert.ok(infoHubSrc.includes('GOOGLE_MAPS_EMBED_URL') && infoHubSrc.includes('فتح الاتجاهات على خرائط Google'));
+
+    console.log('[PASS] 20. Quantity typing, safe suggestions review, newest-first orders, image persistence, luxury banners, SEO sitemap & Google Maps verified.');
   }
 
   console.log('\nAll automated unit & invariant checks PASSED.');

@@ -38,7 +38,10 @@ import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
 import { scoreCategorySearch, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
-import { isProductPublishedToStorefront } from '../../utils/productVariants';
+import {
+  getProductPrimaryImage,
+  isProductPublishedToStorefront,
+} from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
 import { InfoHubTab } from './InfoHubModal';
 
@@ -535,7 +538,7 @@ export const StoreHeader: React.FC<StoreHeaderProps> = ({
                                 <div className="w-11 h-11 rounded-lg overflow-hidden border border-slate-200 dark:border-[#29365a] bg-slate-50 shrink-0">
                                   <ProductVisual
                                     visualKind={prod.visualKind}
-                                    imageUrl={prod.imageUrl}
+                                    imageUrl={getProductPrimaryImage(prod)}
                                     alt={prod.name}
                                   />
                                 </div>

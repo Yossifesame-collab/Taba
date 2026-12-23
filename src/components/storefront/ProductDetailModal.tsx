@@ -5,8 +5,6 @@ import {
   Check,
   Maximize2,
   MessageCircle,
-  Minus,
-  Plus,
   ShoppingBag,
   X,
 } from 'lucide-react';
@@ -15,10 +13,12 @@ import { useTaba } from '../../context/TabaContext';
 import { Product } from '../../types/taba';
 import { buildQuickWhatsAppProductOrderUrl } from '../../utils/whatsapp';
 import {
+  getProductPrimaryImage,
   getSizeSelectorLabel,
   requiresExplicitSizeSelection,
 } from '../../utils/productVariants';
 import { ProductVisual } from '../ProductVisual';
+import { QuantityControl } from '../QuantityControl';
 
 interface ProductDetailModalProps {
   product: Product | null;
@@ -190,14 +190,14 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
             <div className="overflow-y-auto flex-1">
               {/* Top Uncropped Image Showcase with Floating Close & Badge */}
               <div
-                onClick={() => product.imageUrl && setZoomOpen(true)}
+                onClick={() => getProductPrimaryImage(product) && setZoomOpen(true)}
                 className={`relative h-[240px] sm:h-[280px] bg-slate-100/80 dark:bg-[#171b24] flex items-center justify-center p-4 ${
-                  product.imageUrl ? 'cursor-zoom-in group' : ''
+                  getProductPrimaryImage(product) ? 'cursor-zoom-in group' : ''
                 }`}
               >
                 <ProductVisual
                   visualKind={product.visualKind}
-                  imageUrl={product.imageUrl}
+                  imageUrl={getProductPrimaryImage(product)}
                   alt={product.imageAlt || product.name}
                   fit="contain"
                 />
@@ -401,27 +401,12 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                         )}
                       </div>
 
-                      <div className="inline-flex items-center rounded-full border border-slate-200 dark:border-[#2a3245] bg-white dark:bg-[#10131a] px-1 py-0.5">
-                        <button
-                          type="button"
-                          onClick={() => setQty((q) => q + 1)}
-                          aria-label="زيادة الكمية"
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1f2638] cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-8 text-center text-sm font-extrabold tabular-nums">
-                          {qty}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setQty((q) => Math.max(1, q - 1))}
-                          aria-label="تقليل الكمية"
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1f2638] cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                      <QuantityControl
+                        size="sm"
+                        value={qty}
+                        onChange={setQty}
+                        ariaLabelPrefix={`${product.name} - `}
+                      />
                     </div>
 
                     <button
@@ -534,7 +519,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
           </motion.div>
 
           {/* Image Lightbox Zoom */}
-          {zoomOpen && product.imageUrl && (
+          {zoomOpen && getProductPrimaryImage(product) && (
             <div
               onClick={(e) => {
                 e.stopPropagation();
@@ -551,7 +536,7 @@ export const ProductDetailModal: React.FC<ProductDetailModalProps> = ({
                 <X className="w-5 h-5" />
               </button>
               <img
-                src={product.imageUrl}
+                src={getProductPrimaryImage(product)}
                 alt={product.imageAlt || product.name}
                 className="max-w-full max-h-[90vh] object-contain rounded-xl bg-white p-2"
                 referrerPolicy="no-referrer"

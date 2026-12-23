@@ -19,6 +19,11 @@ import {
   X,
 } from 'lucide-react';
 import { BrandLogo } from '../BrandLogo';
+import {
+  DEFAULT_GOOGLE_MAPS_URL,
+  GOOGLE_MAPS_EMBED_URL,
+  STORE_CONFIRMED_ADDRESS,
+} from '../../utils/seo';
 import { useTaba } from '../../context/TabaContext';
 import { ReturnedItemCondition, ReturnedProductEntry, ReturnRequest } from '../../types/taba';
 import {
@@ -328,7 +333,7 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   <MapPin className="w-4 h-4 text-[#d9273e] shrink-0 mt-0.5" />
                   <div>
                     <div className="font-bold text-slate-900 dark:text-white">مقر المعرض</div>
-                    <div className="text-slate-600 dark:text-slate-300 mt-0.5">{settings.storeLocation || 'القناطر الخيرية'}</div>
+                    <div className="text-slate-600 dark:text-slate-300 mt-0.5">{settings.storeLocation || STORE_CONFIRMED_ADDRESS}</div>
                   </div>
                 </div>
                 <div className="rounded-xl border border-slate-200 dark:border-[#29365a] bg-slate-50 dark:bg-[#16203a] p-4 flex items-start gap-2.5 text-xs sm:text-sm">
@@ -370,17 +375,15 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                   <MessageCircle className="w-4 h-4" />
                   <span className="tabular-nums">واتساب: {settings.whatsappNumber}</span>
                 </a>
-                {settings.socialLinks.googleMapsUrl && (
-                  <a
-                    href={settings.socialLinks.googleMapsUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-bold"
-                  >
-                    <MapPin className="w-4 h-4" />
-                    <span>موقع المعرض على خرائط جوجل</span>
-                  </a>
-                )}
+                <a
+                  href={settings.socialLinks.googleMapsUrl || DEFAULT_GOOGLE_MAPS_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#d9273e] hover:bg-[#b81f33] text-white text-xs sm:text-sm font-bold"
+                >
+                  <MapPin className="w-4 h-4" />
+                  <span>فتح الاتجاهات على خرائط Google</span>
+                </a>
                 {settings.socialLinks.facebookUrl && (
                   <a
                     href={settings.socialLinks.facebookUrl}
@@ -412,6 +415,17 @@ export const InfoHubModal: React.FC<InfoHubModalProps> = ({
                     <span>الموقع الرسمي</span>
                   </a>
                 )}
+              </div>
+
+              <div className="rounded-xl overflow-hidden border border-slate-200 dark:border-[#29365a] bg-slate-100 dark:bg-[#0d1424]">
+                <iframe
+                  title="موقع معرض طابا القناطر الخيرية على خرائط جوجل"
+                  src={GOOGLE_MAPS_EMBED_URL}
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                  className="w-full h-56 border-0"
+                  allowFullScreen
+                />
               </div>
             </div>
           )}

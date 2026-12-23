@@ -7,9 +7,7 @@ import {
   Layers,
   Maximize2,
   MessageCircle,
-  Minus,
   Phone,
-  Plus,
   Share2,
   ShieldCheck,
   ShoppingBag,
@@ -26,8 +24,10 @@ import {
   getStoreBusinessHoursStatus,
 } from '../../utils/whatsapp';
 import { ProductVisual } from '../ProductVisual';
+import { QuantityControl } from '../QuantityControl';
 import { normalizePhoneDigits } from '../../utils/phone';
 import {
+  getProductPrimaryImage,
   getSizeSelectorLabel,
   isProductPublishedToStorefront,
   requiresExplicitSizeSelection,
@@ -644,28 +644,12 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                     )}
                   </div>
 
-                  {/* Pill Stepper */}
-                  <div className="inline-flex items-center rounded-full border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] px-1.5 py-1 shrink-0 shadow-2xs">
-                    <button
-                      type="button"
-                      onClick={() => setQty((q) => q + 1)}
-                      aria-label="زيادة الكمية"
-                      className="w-9 h-9 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1c2847] cursor-pointer transition-colors"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </button>
-                    <span className="w-9 text-center text-sm sm:text-base font-extrabold tabular-nums">
-                      {qty}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setQty((q) => Math.max(1, q - 1))}
-                      aria-label="تقليل الكمية"
-                      className="w-9 h-9 rounded-full flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1c2847] cursor-pointer transition-colors"
-                    >
-                      <Minus className="w-4 h-4" />
-                    </button>
-                  </div>
+                  {/* Quantity Control with +/- and direct numeric typing */}
+                  <QuantityControl
+                    value={qty}
+                    onChange={setQty}
+                    ariaLabelPrefix={`${product.name} - `}
+                  />
                 </div>
 
                 {hoursStatus.isOutsideHours && (
@@ -890,7 +874,7 @@ export const ProductFullPage: React.FC<ProductFullPageProps> = ({
                 <div className="h-32 w-full rounded-xl bg-slate-50 dark:bg-[#131d35] overflow-hidden flex items-center justify-center p-2">
                   <ProductVisual
                     visualKind={alt.visualKind}
-                    imageUrl={alt.imageUrl}
+                    imageUrl={getProductPrimaryImage(alt)}
                     alt={alt.imageAlt || alt.name}
                     fit="contain"
                   />

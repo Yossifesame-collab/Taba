@@ -440,7 +440,8 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
         );
       }
 
-      const missingImageWarning = effectivelyPublished && !imageUrl;
+      const missingImageWarning =
+        effectivelyPublished && !imageUrl && !(galleryImages && galleryImages.length > 0);
       resetForm();
       setSaveFeedback({
         ok: true,
@@ -987,7 +988,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
           <div className="w-36 h-28 rounded-lg border border-slate-200 bg-white overflow-hidden">
             <ProductVisual
               visualKind={visualKind}
-              imageUrl={imageUrl}
+              imageUrl={imageUrl || galleryImages[0]}
               alt="معاينة الصورة"
               fit="contain"
             />
@@ -1215,6 +1216,13 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                       setUploadingGallery(true);
                       try {
                         const result = await uploadImageWithFallback(file, 'products');
+                        if (!imageUrl) {
+                          setImageUrl(result.url);
+                          setCompressionInfo(
+                            `تم تعيين الصورة المرفوعة كصورة رئيسية للمنتج (${result.format.toUpperCase()} · ${formatBytes(result.compressedBytes)}) — اضغط حفظ التعديلات لإظهارها للعملاء.`
+                          );
+                          return;
+                        }
                         setGalleryImages((prev) => [...prev.slice(0, 4), result.url]);
                       } finally {
                         setUploadingGallery(false);
@@ -1287,7 +1295,10 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
           </label>
         </div>
 
-        {isVisible && catalogReviewStatus === 'approved' && !imageUrl && (
+        {isVisible &&
+          catalogReviewStatus === 'approved' &&
+          !imageUrl &&
+          !(galleryImages && galleryImages.length > 0) && (
           <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 text-amber-700" />
             <span>
@@ -1499,7 +1510,7 @@ export const AdminProducts: React.FC<AdminProductsProps> = ({
                           بانتظار المراجعة
                         </span>
                       )}
-                      {!prod.imageUrl && (
+                      {!prod.imageUrl && !(prod.galleryImages && prod.galleryImages.length > 0) && (
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-red-50 border border-red-200 text-[#DC2626] text-[10px] font-bold">
                           ينقص صورة
                         </span>

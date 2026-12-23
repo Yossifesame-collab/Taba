@@ -8,10 +8,8 @@ import {
   Home,
   MapPin,
   MessageCircle,
-  Minus,
   Navigation,
   PhoneCall,
-  Plus,
   Printer,
   ShoppingBag,
   Store,
@@ -29,9 +27,10 @@ import {
 } from '../../utils/whatsapp';
 import { BrandLogo } from '../BrandLogo';
 import { ProductVisual } from '../ProductVisual';
+import { QuantityControl } from '../QuantityControl';
 import { formatTrackingSecret } from '../../utils/crypto';
 import { normalizePhoneDigits } from '../../utils/phone';
-import { getOrderItemKey } from '../../utils/productVariants';
+import { getOrderItemKey, getProductPrimaryImage } from '../../utils/productVariants';
 import {
   appendOutOfStockPreferenceNote,
   OUT_OF_STOCK_OPTIONS,
@@ -777,7 +776,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <div className="w-16 h-14 rounded-lg overflow-hidden bg-slate-50 dark:bg-[#0d1424] border border-slate-100 dark:border-[#29365a] shrink-0">
                         <ProductVisual
                           visualKind={prod.visualKind}
-                          imageUrl={prod.imageUrl}
+                          imageUrl={getProductPrimaryImage(prod)}
                           alt={prod.name}
                         />
                       </div>
@@ -807,39 +806,20 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() =>
+                        <QuantityControl
+                          size="sm"
+                          allowZeroDecrease
+                          value={entry.quantity}
+                          onChange={(nextQty) =>
                             updateCartQty(
                               entry.productId,
-                              entry.quantity - 1,
+                              nextQty,
                               entry.selectedColor,
                               entry.selectedSize
                             )
                           }
-                          aria-label="إنقاص الكمية"
-                          className="w-8 h-8 rounded-lg border border-slate-200 dark:border-[#29365a] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1c2847] cursor-pointer"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <span className="w-7 text-center text-sm font-bold tabular-nums">
-                          {entry.quantity}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateCartQty(
-                              entry.productId,
-                              entry.quantity + 1,
-                              entry.selectedColor,
-                              entry.selectedSize
-                            )
-                          }
-                          aria-label="زيادة الكمية"
-                          className="w-8 h-8 rounded-lg border border-slate-200 dark:border-[#29365a] flex items-center justify-center text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1c2847] cursor-pointer"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
+                          ariaLabelPrefix={`${prod.name} - `}
+                        />
                         <button
                           type="button"
                           onClick={() =>

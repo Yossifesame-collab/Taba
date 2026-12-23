@@ -5,6 +5,7 @@ import { Product } from '../../types/taba';
 import { resolveSiteTheme } from '../../utils/themePresets';
 import {
   formatProductSizeSummary,
+  getProductPrimaryImage,
   getSizeSelectorLabel,
   requiresExplicitSizeSelection,
 } from '../../utils/productVariants';
@@ -89,7 +90,7 @@ const ProductCardInner: React.FC<ProductCardProps> = ({
         <div className="relative h-[170px] sm:h-[195px] bg-white dark:bg-[#131d35] border-b border-[#e7ecf5] dark:border-[#29365a] overflow-hidden p-2.5 flex items-center justify-center">
           <ProductVisual
             visualKind={product.visualKind}
-            imageUrl={product.imageUrl}
+            imageUrl={getProductPrimaryImage(product)}
             alt={product.imageAlt || product.name}
             fit="contain"
             className="transition-transform duration-300 group-hover:scale-[1.03]"

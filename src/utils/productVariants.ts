@@ -74,6 +74,21 @@ export function isProductPublishedToStorefront(
 }
 
 /**
+ * Returns the primary display image URL for a product, falling back to the first valid
+ * entry in galleryImages when imageUrl is empty so uploaded photos always show on cards.
+ */
+export function getProductPrimaryImage(
+  product: Pick<Product, 'imageUrl' | 'galleryImages'>
+): string | undefined {
+  const main = typeof product.imageUrl === 'string' ? product.imageUrl.trim() : '';
+  if (main) return main;
+  const fallback = product.galleryImages?.find(
+    (img) => typeof img === 'string' && img.trim().length > 0
+  );
+  return fallback ? fallback.trim() : undefined;
+}
+
+/**
  * Normalizes a product name for duplicate detection across existing and staged catalog entries.
  */
 export function normalizeCatalogProductName(name: string): string {

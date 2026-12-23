@@ -28,7 +28,6 @@ import {
 import { uploadImageWithFallback } from '../../utils/imageProcessor';
 import {
   MISSING_PRODUCT_MODE_LABELS,
-  buildInstantPublishProductPayload,
   extractSuggestionBatchInfo,
   findPossibleCatalogMatches,
   isConfirmedForPrep,
@@ -136,6 +135,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
   const [editUploadingImg, setEditUploadingImg] = useState(false);
   const [editBusyMode, setEditBusyMode] = useState<'draft' | 'publish' | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
+  const [publishConfirmChecked, setPublishConfirmChecked] = useState(false);
 
   // Analytics: most frequently requested missing products grouped by normalizedName
   const topMissingDemand = useMemo(() => {
@@ -201,65 +201,6 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
     }
   };
 
-  /**
-   * One-click «تأكيد»: immediately publishes the product on the storefront
-   * (isVisible: true, catalogReviewStatus: 'approved') and marks the suggestion
-   * as 'تمت الإضافة للموقع' without opening any form or asking for a second confirmation.
-   */
-  const handleInstantConfirmPublish = async (req: MissingProductRequest) => {
-    if (!canManageProducts || busyReqId) return;
-    const existingLinked = req.linkedProductId
-      ? products.find((p) => p.id === req.linkedProductId)
-      : undefined;
-
-    const built = buildInstantPublishProductPayload(req, categories, existingLinked);
-    if (!built.ok) {
-      setReqFeedback({
-        ok: false,
-        text: 'error' in built ? built.error : 'تعذر تجهيز المنتج للنشر الفوري.',
-      });
-      return;
-    }
-
-    setBusyReqId(req.id);
-    setReqFeedback(null);
-    try {
-      const prodRes = await saveProduct(built.value.payload);
-      if (!prodRes.ok) {
-        setReqFeedback({
-          ok: false,
-          text: `تعذر نشر المنتج «${req.productName}»: ${prodRes.error ?? 'خطأ غير متوقع.'}`,
-        });
-        return;
-      }
-
-      const publishedId = prodRes.productId ?? existingLinked?.id;
-      const cleanNote =
-        stripConfirmedForPrepMarker(replyDrafts[req.id] ?? req.adminReply) ||
-        'تم تأكيد الاقتراح ونشر المنتج فورًا على الموقع.';
-      const statusRes = await updateMissingProductStatus(
-        req.id,
-        'تمت الإضافة للموقع',
-        cleanNote,
-        publishedId
-      );
-
-      if (!statusRes.ok) {
-        setReqFeedback({
-          ok: false,
-          text: `تم نشر المنتج «${built.value.payload.name}» على الموقع للعملاء، لكن تعذر تحديث حالة الاقتراح: ${statusRes.error ?? ''}`,
-        });
-      } else {
-        setReqFeedback({
-          ok: true,
-          text: `تم نشر المنتج «${built.value.payload.name}» فورًا على الموقع للعملاء في قسم «${built.value.resolvedCategoryName}». يمكنك تعديل أي تفاصيل لاحقًا عبر زر «تعديل».`,
-        });
-      }
-    } finally {
-      setBusyReqId(null);
-    }
-  };
-
   const openEditModal = (req: MissingProductRequest) => {
     if (!canManageProducts) return;
     const parsed = parseMissingProductDetails(req);
@@ -277,6 +218,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
         .join('\n');
 
     setEditError(null);
+    setPublishConfirmChecked(false);
     setEditDraft({
       req,
       existingProductId: linked?.id,
@@ -345,6 +287,12 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
     }
 
     const isPublishing = mode === 'publish';
+    if (isPublishing && !publishConfirmChecked) {
+      setEditError(
+        'يرجى تأكيد مراجعة اسم المنتج والقسم وحالة الصورة والسعر الداخلي قبل النشر للعملاء.'
+      );
+      return;
+    }
     setEditBusyMode(mode);
     try {
       const prodRes = await saveProduct({
@@ -449,7 +397,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
         <div>
           <h2 className="text-xl font-bold text-slate-900">طلبات واقتراحات المنتجات</h2>
           <p className="text-xs sm:text-sm text-slate-500 mt-1">
-            اضغط «تأكيد» لنشر المنتج فورًا على الموقع للعملاء، أو «تعديل» لفتح نموذج تعديل البيانات ثم النشر من داخله.
+            اقتراحات العملاء تبقى قيد المراجعة فقط ولا تُنشر تلقائيًا على الموقع إلا بعد فتحها ومراجعة بياناتها واعتمادها.
           </p>
         </div>
 
@@ -513,6 +461,12 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
       {/* Tab 1: Missing Products & Suggestions */}
       {tab === 'missing' && (
         <div className="space-y-5">
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-4 py-3 text-xs font-semibold text-[#0b347e] flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-[#1D4ED8]" />
+            <span>
+              سياسة الأمان: اقتراحات العملاء تبقى قيد المراجعة فقط ولا تُنشر تلقائيًا على الموقع أو الكتالوج إلا بعد الضغط على «مراجعة واعتماد» والتحقق من البيانات والصورة والقسم والسعر الداخلي.
+            </span>
+          </div>
           {topMissingDemand.length > 0 && (
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-2.5">
               <div className="text-xs sm:text-sm font-extrabold text-amber-950 flex items-center gap-1.5">
@@ -717,7 +671,7 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
                         </div>
                       </div>
 
-                      {/* Primary Action Buttons: تأكيد (نشر فوري) + تعديل + رفض/واتساب/حذف */}
+                      {/* Primary Action Buttons: مراجعة واعتماد (بدون نشر تلقائي) + تعديل + رفض/واتساب/حذف */}
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {canManageProducts &&
                           req.status !== 'مرفوض' &&
@@ -726,12 +680,12 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
                             <button
                               type="button"
                               disabled={busyReqId === req.id}
-                              onClick={() => void handleInstantConfirmPublish(req)}
-                              title="نشر المنتج فورًا على الموقع للعملاء"
+                              onClick={() => openEditModal(req)}
+                              title="فتح نموذج المراجعة للتحقق من البيانات والصورة والقسم والسعر قبل النشر"
                               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>{busyReqId === req.id ? 'جاري النشر...' : 'تأكيد'}</span>
+                              <span>مراجعة واعتماد</span>
                             </button>
                           )}
 
@@ -1557,34 +1511,51 @@ export const AdminMissingAndFeedback: React.FC<AdminMissingAndFeedbackProps> = (
               )}
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2.5">
-              <button
-                type="button"
-                disabled={Boolean(editBusyMode)}
-                onClick={() => setEditDraft(null)}
-                className="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-50"
-              >
-                إلغاء
-              </button>
+            <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 space-y-3">
+              <label className="flex items-start gap-2.5 text-xs font-semibold text-slate-800 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={publishConfirmChecked}
+                  onChange={(e) => {
+                    setPublishConfirmChecked(e.target.checked);
+                    if (e.target.checked) setEditError(null);
+                  }}
+                  className="mt-0.5 rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
+                />
+                <span>
+                  أؤكد أنني راجعت اسم المنتج والقسم وحالة الصورة والسعر الداخلي وأوافق على نشره للعملاء في المتجر.
+                </span>
+              </label>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
                 <button
                   type="button"
-                  disabled={Boolean(editBusyMode) || editUploadingImg}
-                  onClick={() => void handleSaveFromModal('draft')}
-                  className="px-4 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  disabled={Boolean(editBusyMode)}
+                  onClick={() => setEditDraft(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-200 bg-white text-slate-700 text-xs font-bold cursor-pointer disabled:opacity-50"
                 >
-                  {editBusyMode === 'draft' ? 'جاري حفظ المسودة...' : 'حفظ كمسودة مخفية'}
+                  إلغاء
                 </button>
-                <button
-                  type="button"
-                  disabled={Boolean(editBusyMode) || editUploadingImg}
-                  onClick={() => void handleSaveFromModal('publish')}
-                  className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold cursor-pointer disabled:opacity-60"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{editBusyMode === 'publish' ? 'جاري النشر...' : 'نشر'}</span>
-                </button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={Boolean(editBusyMode) || editUploadingImg}
+                    onClick={() => void handleSaveFromModal('draft')}
+                    className="px-4 py-2 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {editBusyMode === 'draft' ? 'جاري حفظ المسودة...' : 'حفظ كمسودة مخفية'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={Boolean(editBusyMode) || editUploadingImg || !publishConfirmChecked}
+                    onClick={() => void handleSaveFromModal('publish')}
+                    className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>{editBusyMode === 'publish' ? 'جاري النشر...' : 'اعتماد ونشر'}</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
