@@ -43,6 +43,7 @@ import {
   loadSavedCustomerProfile,
   saveCustomerProfile,
 } from '../../utils/customerProfile';
+import { CUSTOMER_DELIVERY_NOTICE_TEXT } from '../../utils/orderDelivery';
 
 const CHECKOUT_IDEM_STORAGE_KEY = 'taba_active_checkout_idem_v1';
 
@@ -91,7 +92,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const {
     cart,
     products,
-    zones,
     settings,
     updateCartQty,
     removeFromCart,
@@ -100,7 +100,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     submitOrder,
   } = useTaba();
 
-  const activeZones = useMemo(() => zones.filter((z) => z.isActive), [zones]);
   const hoursStatus = getStoreBusinessHoursStatus(settings.businessHours);
 
   const initialSavedProfile = useMemo(() => loadSavedCustomerProfile(), []);
@@ -108,11 +107,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   const [customerName, setCustomerName] = useState(() => initialSavedProfile.customerName ?? '');
   const [customerPhone, setCustomerPhone] = useState(() => initialSavedProfile.customerPhone ?? '');
-  const [zoneId, setZoneId] = useState<string>(() => {
-    const savedZone = initialSavedProfile.zoneId;
-    if (savedZone && activeZones.some((z) => z.id === savedZone)) return savedZone;
-    return activeZones[0]?.id ?? '';
-  });
   const [addressType, setAddressType] = useState<AddressPlaceType>(
     () => initialSavedProfile.addressType ?? 'شقة'
   );
@@ -147,19 +141,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const [codeCopied, setCodeCopied] = useState(false);
   const [secretCopied, setSecretCopied] = useState(false);
 
-  // Ensure zoneId always points to an active zone once Firestore zones load
-  useEffect(() => {
-    if (activeZones.length === 0) return;
-    if (!zoneId || !activeZones.some((z) => z.id === zoneId)) {
-      const savedZone = loadSavedCustomerProfile().zoneId;
-      if (savedZone && activeZones.some((z) => z.id === savedZone)) {
-        setZoneId(savedZone);
-      } else {
-        setZoneId(activeZones[0].id);
-      }
-    }
-  }, [activeZones, zoneId]);
-
   // Auto-save customer details immediately (debounced) so leaving mid-checkout never loses info
   useEffect(() => {
     if (!hasHydratedProfileRef.current || !saveAddressForFuture) return;
@@ -181,7 +162,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       saveCustomerProfile({
         customerName: customerName.trim() || undefined,
         customerPhone: customerPhone.trim() || undefined,
-        zoneId: zoneId || undefined,
         addressType,
         streetName: streetName.trim() || undefined,
         buildingNumber: buildingNumber.trim() || undefined,
@@ -198,7 +178,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     saveAddressForFuture,
     customerName,
     customerPhone,
-    zoneId,
     addressType,
     streetName,
     buildingNumber,
@@ -225,7 +204,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       const saved = loadSavedCustomerProfile();
       setCustomerName(saved.customerName ?? '');
       setCustomerPhone(saved.customerPhone ?? '');
-      if (saved.zoneId && activeZones.some((z) => z.id === saved.zoneId)) setZoneId(saved.zoneId);
       if (saved.addressType) setAddressType(saved.addressType);
       setStreetName(saved.streetName ?? '');
       setBuildingNumber(saved.buildingNumber ?? '');
@@ -238,7 +216,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
-  }, [activeZones]);
+  }, []);
 
   const hasSavedInfo = hasAnySavedCustomerData({
     customerName,
@@ -277,7 +255,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     return () => window.removeEventListener('keydown', onEsc);
   }, [isOpen, onClose]);
 
-  const selectedZone = zones.find((z) => z.id === zoneId) ?? activeZones[0];
   const totalItems = cart.reduce((sum, entry) => sum + entry.quantity, 0);
   const missingCartEntries = cart.filter(
     (entry) => !products.some((p) => p.id === entry.productId)
@@ -361,7 +338,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       const res = await submitOrder({
         customerName,
         customerPhone: normalizedPhone,
-        zoneId: selectedZone?.id ?? '',
         addressType,
         streetName,
         buildingNumber,
@@ -384,7 +360,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         saveCustomerProfile({
           customerName: customerName.trim(),
           customerPhone: normalizedPhone,
-          zoneId: selectedZone?.id ?? '',
           addressType,
           streetName: streetName.trim(),
           buildingNumber: buildingNumber.trim(),
@@ -501,9 +476,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <CheckCircle2 className="w-6 h-6 shrink-0" />
                   <span>{settings.copy.orderSuccessTitle}</span>
                 </div>
-                <p className="text-sm text-emerald-950 dark:text-emerald-100 leading-relaxed flex items-start gap-2">
+                <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100 leading-relaxed flex items-start gap-2">
                   <PhoneCall className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0 mt-1" />
-                  <span>{settings.copy.orderSuccessSubtitle}</span>
+                  <span>{CUSTOMER_DELIVERY_NOTICE_TEXT}</span>
                 </p>
 
                 {/* Prominent Inquiry Code Box */}
@@ -619,9 +594,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     </span>
                   </div>
                   <div className="sm:col-span-2">
-                    <span className="text-slate-500 dark:text-slate-400">المنطقة والعنوان: </span>
+                    <span className="text-slate-500 dark:text-slate-400">العنوان: </span>
                     <span className="font-medium text-slate-900 dark:text-slate-100">
-                      {completedOrder.zoneName} — {completedOrder.detailedAddress}
+                      {completedOrder.detailedAddress}
                       {completedOrder.landmark && completedOrder.landmark !== 'غير محدد'
                         ? ` (علامة مميزة: ${completedOrder.landmark})`
                         : ''}
@@ -654,10 +629,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                 </div>
 
                 <div className="border-t border-slate-100 dark:border-[#29365a] pt-3 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm text-slate-700 dark:text-slate-300">
-                  <span>
-                    رسوم التوصيل للمنطقة:{' '}
-                    <strong className="tabular-nums">{completedOrder.deliveryFee} ج.م</strong>
-                  </span>
+                  <span>تكلفة التوصيل: تُحدَّد هاتفيًا مع مندوب التوصيل</span>
                   <span>طريقة الدفع: {completedOrder.paymentMethod}</span>
                 </div>
                 {completedOrder.couponCode && (
@@ -704,26 +676,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
               {/* Trial Mode Notice or Live Pricing Card */}
               {settings.theme.showPricesOnStore ? (
                 <div className="rounded-xl bg-blue-50 dark:bg-[#16203a] border border-blue-200 dark:border-[#29365a] p-3.5 text-xs sm:text-sm text-[#0B3B91] dark:text-blue-200 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span>إجمالي المنتجات ({totalItems} قطعة):</span>
+                  <div className="flex items-center justify-between font-extrabold text-sm">
+                    <span>إجمالي المنتجات ({totalItems} قطعة — قبل تكلفة التوصيل):</span>
                     <strong className="tabular-nums">{itemsSubtotal} ج.م</strong>
                   </div>
-                  {selectedZone && (
-                    <div className="flex items-center justify-between">
-                      <span>رسوم التوصيل ({selectedZone.name}):</span>
-                      <strong className="tabular-nums">{selectedZone.fee} ج.م</strong>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between border-t border-blue-200 dark:border-[#29365a] pt-1.5 font-extrabold text-sm">
-                    <span>الإجمالي التقديري قبل الكوبون:</span>
-                    <strong className="tabular-nums">
-                      {itemsSubtotal + (selectedZone?.fee ?? 0)} ج.م
-                    </strong>
-                  </div>
+                  <p className="text-[11px] sm:text-xs font-medium text-[#0B3B91]/90 dark:text-blue-200/90 leading-relaxed">
+                    {CUSTOMER_DELIVERY_NOTICE_TEXT}
+                  </p>
                 </div>
               ) : (
                 <div className="rounded-xl bg-blue-50 dark:bg-[#16203a] border border-blue-200 dark:border-[#29365a] p-3.5 text-xs sm:text-sm text-[#0B3B91] dark:text-blue-200 font-medium leading-relaxed">
-                  {settings.copy.cartNoticeText}
+                  {CUSTOMER_DELIVERY_NOTICE_TEXT}
                 </div>
               )}
 
@@ -903,42 +866,6 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    منطقة التوصيل *
-                  </label>
-                  <select
-                    required
-                    value={selectedZone?.id ?? ''}
-                    onChange={(e) => setZoneId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-200 dark:border-[#29365a] bg-white dark:bg-[#0d1424] text-slate-900 dark:text-white px-3 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
-                  >
-                    {activeZones.map((z) => (
-                      <option key={z.id} value={z.id}>
-                        {z.name} — رسوم التوصيل: {z.fee} ج.م
-                      </option>
-                    ))}
-                  </select>
-
-                  {selectedZone && (
-                    <div className="mt-2 rounded-lg bg-slate-50 dark:bg-[#16203a] border border-slate-200 dark:border-[#29365a] p-3 text-xs text-slate-700 dark:text-slate-300 space-y-1">
-                      <div>
-                        رسوم التوصيل لهذه المنطقة:{' '}
-                        <strong className="tabular-nums text-slate-900 dark:text-white">{selectedZone.fee} ج.م</strong>
-                      </div>
-                      <div>
-                        الحد الأدنى للطلب: <strong>{selectedZone.minOrderNote}</strong>
-                        {totalItems < selectedZone.minItemsCount && (
-                          <span className="text-[#DC2626] dark:text-rose-400 font-bold block mt-1 tabular-nums">
-                            يرجى إضافة {selectedZone.minItemsCount - totalItems} قطعة أخرى للوصول للحد الأدنى لهذه المنطقة.
-                          </span>
-                        )}
-                      </div>
-                      <div>مواعيد التوصيل: {selectedZone.deliveryHours}</div>
-                    </div>
-                  )}
-                </div>
-
                 {/* Simplified Address Registration (Floor & Apartment optional) */}
                 <div className="rounded-xl border border-blue-200 dark:border-[#29365a] bg-blue-50/40 dark:bg-[#16203a] p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
@@ -1079,7 +1006,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                       <div>
                         <div className="font-bold text-[#0b347e] dark:text-blue-300">معاينة العنوان المسجل للمندوب:</div>
                         <div className="mt-0.5">
-                          {selectedZone?.name} — {composedAddressPreview}
+                          {composedAddressPreview}
                           {landmark.trim() ? ` · علامة مميزة: ${landmark.trim()}` : ''}
                         </div>
                       </div>
@@ -1162,7 +1089,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 px-3 py-2 text-[11px] sm:text-xs font-semibold text-emerald-900 dark:text-emerald-200 leading-relaxed flex items-start gap-2">
                     <CheckCircle2 className="w-4 h-4 text-[#168b53] dark:text-emerald-400 shrink-0 mt-0.5" />
                     <span>
-                      تُرسَل الفاتورة النهائية للتأكيد قبل خروج المندوب — لا يُلزمك الطلب إلا بعد موافقتك.
+                      {CUSTOMER_DELIVERY_NOTICE_TEXT}
                     </span>
                   </div>
                 </div>
@@ -1193,7 +1120,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <a
                     href={buildQuickWhatsAppCartOrderUrl(
                       quickCartItems,
-                      selectedZone?.name,
+                      undefined,
                       settings.whatsappNumber,
                       settings.businessHours
                     )}

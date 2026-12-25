@@ -11,7 +11,6 @@ import {
   DocumentData,
   DocumentReference,
   DocumentSnapshot,
-  enableNetwork,
   getDoc,
   getDocFromServer,
   getDocs,
@@ -35,25 +34,11 @@ const targetDbId =
     ? activeFirebaseConfig.firestoreDatabaseId
     : undefined;
 
-function isEmbeddedIframe(): boolean {
-  try {
-    return typeof window !== 'undefined' && window.self !== window.top;
-  } catch {
-    return true;
-  }
-}
-
 function createFirestoreInstance() {
-  const settings = isEmbeddedIframe()
-    ? {
-        experimentalForceLongPolling: true,
-        experimentalLongPollingOptions: { timeoutSeconds: 15 },
-        ignoreUndefinedProperties: true,
-      }
-    : {
-        experimentalAutoDetectLongPolling: true,
-        ignoreUndefinedProperties: true,
-      };
+  const settings = {
+    experimentalAutoDetectLongPolling: true,
+    ignoreUndefinedProperties: true,
+  };
   try {
     return targetDbId
       ? initializeFirestore(app, settings, targetDbId)
@@ -301,8 +286,7 @@ export async function getDocWithRetry<T = DocumentData>(
       if (!isTransientFirestoreOfflineError(error) || attempt === maxAttempts - 1) {
         throw error;
       }
-      await enableNetwork(db).catch(() => {});
-      const delayMs = 450 * (attempt + 1);
+      const delayMs = 600 * (attempt + 1);
       await new Promise((resolve) => window.setTimeout(resolve, delayMs));
     }
   }
@@ -323,8 +307,7 @@ export async function getDocsWithRetry<T = DocumentData>(
       if (!isTransientFirestoreOfflineError(error) || attempt === maxAttempts - 1) {
         throw error;
       }
-      await enableNetwork(db).catch(() => {});
-      const delayMs = 450 * (attempt + 1);
+      const delayMs = 600 * (attempt + 1);
       await new Promise((resolve) => window.setTimeout(resolve, delayMs));
     }
   }
@@ -337,8 +320,7 @@ export async function testConnection(): Promise<boolean> {
     return true;
   } catch (error) {
     if (isTransientFirestoreOfflineError(error)) {
-      await enableNetwork(db).catch(() => {});
-      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
       try {
         await getDocFromServer(doc(db, 'test', 'connection'));
         return true;

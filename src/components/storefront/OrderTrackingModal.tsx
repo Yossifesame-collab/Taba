@@ -381,7 +381,7 @@ export const OrderTrackingModal: React.FC<OrderTrackingModalProps> = ({
                               الطلب {matchedOrder.orderNumber}
                             </div>
                             <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              {matchedOrder.customerName} · {matchedOrder.zoneName}
+                              {matchedOrder.customerName}
                             </div>
                             <div className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                               {matchedOrder.addressType ? `${matchedOrder.addressType} — ` : ''}

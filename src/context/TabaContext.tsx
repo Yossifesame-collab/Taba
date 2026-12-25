@@ -47,6 +47,11 @@ import {
 } from '../utils/productVariants';
 import { buildOrderValidationPlan } from '../utils/orderValidationChunks';
 import {
+  calculateOrderTotals,
+  isOrderDeliveryFeeConfirmed,
+  sanitizeOrderDiscount,
+} from '../utils/orderDelivery';
+import {
   CACHE_SCHEMA_VERSION,
   CatalogSyncReason,
   isNavigatorOffline,
@@ -112,7 +117,11 @@ import {
   KEYLESS_TRACKING_SEED,
   normalizeTrackingSecret,
 } from '../utils/crypto';
-import { sanitizeImageForFirestore, validateProductMediaSize } from '../utils/imageProcessor';
+import {
+  sanitizeImageForFirestore,
+  validateBannerMediaSize,
+  validateProductMediaSize,
+} from '../utils/imageProcessor';
 import { sanitizeOrderQuantity } from '../components/QuantityControl';
 import {
   mergeSettingsWithDefaults,
@@ -258,7 +267,7 @@ interface TabaContextValue extends PersistedState {
   submitOrder: (payload: {
     customerName: string;
     customerPhone: string;
-    zoneId: string;
+    zoneId?: string;
     addressType?: AddressPlaceType;
     streetName?: string;
     buildingNumber?: string;
@@ -340,13 +349,15 @@ interface TabaContextValue extends PersistedState {
       cancellationReason?: string;
       items?: OrderItem[];
       deliveryFee?: number;
+      deliveryFeeConfirmed?: boolean;
     }
-  ) => Promise<{ ok: boolean; error?: string }>;
+  ) => Promise<{ ok: boolean; error?: string; computedTotal?: number; confirmedFee?: number }>;
   updateOrderItemsAndFeeByStaff: (
     orderId: string,
     updates: {
       items: OrderItem[];
-      deliveryFee: number;
+      deliveryFee?: number;
+      deliveryFeeConfirmed?: boolean;
       notes?: string;
     }
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -919,14 +930,12 @@ function buildTrackingPayload(order: Order) {
     orderId: order.id,
     orderNumber: order.orderNumber,
     customerName: order.customerName,
-    zoneName: order.zoneName,
     addressType: order.addressType,
     detailedAddress: order.detailedAddress,
     landmark: order.landmark || '',
     locationUrl: order.locationUrl,
     notes: order.notes || '',
     couponCode: order.couponCode,
-    deliveryFee: order.deliveryFee,
     reviewedDiscount: order.reviewedDiscount,
     reviewedTotal: order.reviewedTotal,
     priceReviewedByStaff: order.priceReviewedByStaff,
@@ -3050,7 +3059,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const submitOrder = async (payload: {
     customerName: string;
     customerPhone: string;
-    zoneId: string;
+    zoneId?: string;
     addressType?: AddressPlaceType;
     streetName?: string;
     buildingNumber?: string;
@@ -3083,18 +3092,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { ok: false, error: 'يرجى إدخال رقم هاتف مصري صحيح مكون من 11 رقمًا' };
     }
 
-    const zone = zones.find((z) => z.id === payload.zoneId);
-    if (!zone || !zone.isActive) {
-      return { ok: false, error: 'منطقة التوصيل المختارة متوقفة حاليًا' };
-    }
-
     const totalQty = cart.reduce((acc, c) => acc + c.quantity, 0);
-    if (totalQty < zone.minItemsCount) {
-      return {
-        ok: false,
-        error: `الحد الأدنى للطلب في ${zone.name} هو ${zone.minItemsCount} قطع (${zone.minOrderNote})`,
-      };
-    }
 
     if (cart.length > 100) {
       return {
@@ -3153,7 +3151,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const cleanIdemKey = payload.idempotencyKey
       ? payload.idempotencyKey.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
       : '';
-    const orderFingerprint = computeOrderFingerprint(phoneClean, zone.id, items);
+    const orderFingerprint = computeOrderFingerprint(phoneClean, '', items);
 
     if (inFlightOrderFingerprintsRef.current.has(orderFingerprint)) {
       return { ok: false, error: 'جاري تسجيل هذا الطلب حاليًا، يرجى الانتظار لحظات.' };
@@ -3261,9 +3259,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           .filter(Boolean)
           .join(' — ')
       : payload.detailedAddress.trim();
-    const composedAddress = (
-      rawComposedAddress.length >= 3 ? rawComposedAddress : `${rawComposedAddress} (${zone.name})`
-    ).slice(0, 400);
+    const composedAddress = rawComposedAddress.slice(0, 400);
+    if (composedAddress.length < 3) {
+      return { ok: false, error: 'يرجى كتابة العنوان التفصيلي بشكل واضح لتوصيل الطلب.' };
+    }
 
     const nowIso = new Date().toISOString();
     const newOrder: Order = {
@@ -3271,8 +3270,6 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       orderNumber,
       customerName: nameClean,
       customerPhone: phoneClean,
-      zoneId: zone.id,
-      zoneName: zone.name,
       addressType: payload.addressType,
       streetName: payload.streetName?.trim().slice(0, 160) || undefined,
       buildingNumber: payload.buildingNumber?.trim().slice(0, 40) || undefined,
@@ -3283,7 +3280,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       landmark: (payload.landmark.trim() || 'غير محدد').slice(0, 200),
       notes: payload.notes.trim().slice(0, 500),
       couponCode: appliedCouponCode,
-      deliveryFee: zone.fee,
+      deliveryFee: 0,
+      deliveryFeeConfirmed: false,
       reviewedDiscount: 0,
       priceReviewedByStaff: false,
       customerApprovedTotal: false,
@@ -3297,7 +3295,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           newStatus: 'طلب جديد',
           changedAt: nowIso,
           changedBy: payload.customerName.trim(),
-          notes: 'تم إرسال الطلب بانتظار مراجعة الأسعار والتوفر من فريق المعرض',
+          notes: 'تم إرسال الطلب بانتظار التواصل هاتفيًا من مندوب التوصيل لتأكيد التفاصيل وتكلفة التوصيل',
         },
       ],
       createdAt: nowIso,
@@ -3396,18 +3394,10 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (code === 'permission-denied' || rawMessage.includes('permission-denied')) {
         try {
           const checkProductIds = Array.from(new Set(items.map((it) => it.productId)));
-          const [zoneSnap, couponSnap, ...prodSnaps] = await Promise.all([
-            getDoc(doc(db, 'zones', zone.id)),
+          const [couponSnap, ...prodSnaps] = await Promise.all([
             appliedCouponCode ? getDoc(doc(db, 'coupons', appliedCouponCode)) : Promise.resolve(null),
             ...checkProductIds.map((pid) => getDoc(doc(db, 'products', pid))),
           ]);
-          if (!zoneSnap.exists()) {
-            return {
-              ok: false,
-              error:
-                'منطقة التوصيل غير مهيّأة في قاعدة البيانات السحابية. يرجى تحديث الصفحة والمحاولة مرة أخرى.',
-            };
-          }
           if (appliedCouponCode && (!couponSnap || !couponSnap.exists())) {
             return {
               ok: false,
@@ -3427,21 +3417,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
               error: `تعذر تسجيل الطلب لأن المنتجات التالية لم تعد موجودة بقاعدة البيانات: (${missingNames.slice(0, 3).join('، ')}). يرجى إزالتها من السلة ثم إعادة المحاولة.`,
             };
           }
-          const remoteZone = zoneSnap.data() as Partial<DeliveryZone>;
-          if (
-            !remoteZone.isActive ||
-            remoteZone.fee !== zone.fee ||
-            remoteZone.name !== zone.name
-          ) {
-            return {
-              ok: false,
-              error:
-                'تم تعديل بيانات منطقة التوصيل أو رسومها في لوحة الإدارة، يرجى تحديث الصفحة ثم إعادة تسجيل الطلب.',
-            };
-          }
           return {
             ok: false,
-            error: `تم رفض عملية تسجيل الطلب من قواعد الأمان (${code || 'permission-denied'}) رغم سلامة المنطقة وجميع المنتجات (${checkProductIds.length} صنف${appliedCouponCode ? ' + الكوبون' : ''}). قد يكون هناك تعارض بين نسخة الواجهة ونسخة قواعد Firestore المنشورة على المشروع.`,
+            error: `تم رفض عملية تسجيل الطلب من قواعد الأمان (${code || 'permission-denied'}) رغم سلامة جميع المنتجات (${checkProductIds.length} صنف${appliedCouponCode ? ' + الكوبون' : ''}). قد يكون هناك تعارض بين نسخة الواجهة ونسخة قواعد Firestore المنشورة على المشروع.`,
           };
         } catch (diagErr) {
           const diagMsg = diagErr instanceof Error ? diagErr.message : String(diagErr);
@@ -3541,15 +3519,16 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         orderNumber: String(t.orderNumber),
         customerName: String(t.customerName),
         customerPhone: phoneClean,
-        zoneId: staffMatched?.zoneId ?? '',
-        zoneName: String(t.zoneName),
+        zoneId: staffMatched?.zoneId,
+        zoneName: staffMatched?.zoneName,
         addressType: t.addressType as AddressPlaceType | undefined,
         detailedAddress: String(t.detailedAddress),
         landmark: String(t.landmark || ''),
         locationUrl: t.locationUrl ? String(t.locationUrl) : undefined,
         notes: String(t.notes || ''),
         couponCode: t.couponCode ? String(t.couponCode) : undefined,
-        deliveryFee: Number(t.deliveryFee || 0),
+        deliveryFee: 0,
+        deliveryFeeConfirmed: false,
         reviewedDiscount: Number(t.reviewedDiscount || 0),
         reviewedTotal: t.reviewedTotal !== undefined ? Number(t.reviewedTotal) : undefined,
         priceReviewedByStaff: Boolean(t.priceReviewedByStaff),
@@ -3773,7 +3752,17 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     try {
       const batch = writeBatch(db);
-      batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
+      batch.update(doc(db, 'order_tracking', trackingKey), {
+        detailedAddress: updatedOrder.detailedAddress,
+        landmark: updatedOrder.landmark || '',
+        notes: updatedOrder.notes || '',
+        items: updatedOrder.items,
+        history: updatedOrder.history,
+        actionAuthHash: updatedOrder.actionAuthHash,
+        customerActionCount: updatedOrder.customerActionCount ?? nextActionCount,
+        lastCustomerActionId: updatedOrder.lastCustomerActionId,
+        updatedAt: serverTimestamp(),
+      });
       batch.set(doc(db, 'order_customer_actions', actionId), {
         id: actionId,
         orderId: order.id,
@@ -3876,7 +3865,15 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     try {
       const batch = writeBatch(db);
-      batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
+      batch.update(doc(db, 'order_tracking', trackingKey), {
+        status: 'ملغي',
+        cancellationReason: cleanReason,
+        history: updatedOrder.history,
+        actionAuthHash: updatedOrder.actionAuthHash,
+        customerActionCount: updatedOrder.customerActionCount ?? nextActionCount,
+        lastCustomerActionId: updatedOrder.lastCustomerActionId,
+        updatedAt: serverTimestamp(),
+      });
       batch.set(doc(db, 'order_customer_actions', actionId), {
         id: actionId,
         orderId: order.id,
@@ -3978,7 +3975,14 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     try {
       const batch = writeBatch(db);
-      batch.set(doc(db, 'order_tracking', trackingKey), buildTrackingPayload(updatedOrder));
+      batch.update(doc(db, 'order_tracking', trackingKey), {
+        items: updatedOrder.items,
+        history: updatedOrder.history,
+        actionAuthHash: updatedOrder.actionAuthHash,
+        customerActionCount: updatedOrder.customerActionCount ?? nextActionCount,
+        lastCustomerActionId: updatedOrder.lastCustomerActionId,
+        updatedAt: serverTimestamp(),
+      });
       batch.set(doc(db, 'order_customer_actions', actionId), {
         id: actionId,
         orderId: order.id,
@@ -4225,8 +4229,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       cancellationReason?: string;
       items?: OrderItem[];
       deliveryFee?: number;
+      deliveryFeeConfirmed?: boolean;
     }
-  ): Promise<{ ok: boolean; error?: string }> => {
+  ): Promise<{ ok: boolean; error?: string; computedTotal?: number; confirmedFee?: number }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يرجى تسجيل الدخول أولاً' };
     if (actor.role !== 'owner' && !actor.permissions.manageOrders) {
@@ -4247,6 +4252,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       let oldStatusLabel: OrderStatus = updates.newStatus;
       let orderNumberLabel = orderId;
+      let txComputedTotal: number | undefined;
+      let txConfirmedFee: number | undefined;
 
       await runTransaction(db, async (tx) => {
         const freshSnap = await tx.get(ordRef);
@@ -4261,9 +4268,21 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           updates.items !== undefined
             ? updates.items.filter((i) => i.quantity > 0)
             : freshData.items;
+        const nextDeliveryFeeConfirmed =
+          updates.deliveryFeeConfirmed !== undefined
+            ? updates.deliveryFeeConfirmed
+            : isOrderDeliveryFeeConfirmed(freshData);
         const nextDeliveryFee =
-          updates.deliveryFee !== undefined ? updates.deliveryFee : freshData.deliveryFee;
-        const nextDiscount = updates.reviewedDiscount ?? freshData.reviewedDiscount;
+          updates.deliveryFee !== undefined
+            ? Math.max(0, Number(updates.deliveryFee) || 0)
+            : freshData.deliveryFee !== undefined
+            ? Math.max(0, Number(freshData.deliveryFee) || 0)
+            : 0;
+        const nextDiscount = sanitizeOrderDiscount(
+          updates.reviewedDiscount !== undefined
+            ? updates.reviewedDiscount
+            : freshData.reviewedDiscount
+        );
 
         const oldQtyByProd = new Map<string, number>();
         for (const it of freshData.items) {
@@ -4344,12 +4363,16 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
             internalUnitPrice: Math.max(0, Number(resolvedUnitPrice) || 0),
           };
         });
-        const internalSub = cleanItems.reduce(
-          (sum, it) => sum + it.internalUnitPrice * it.quantity,
-          0
-        );
-        const computedTotal = Math.max(0, internalSub - nextDiscount + nextDeliveryFee);
-        const nextReviewedTotal = updates.reviewedTotal ?? computedTotal;
+        const totals = calculateOrderTotals({
+          items: cleanItems,
+          discount: nextDiscount,
+          deliveryFee: nextDeliveryFee,
+          deliveryFeeConfirmed: nextDeliveryFeeConfirmed,
+        });
+        // Always ignore any client-supplied updates.reviewedTotal; transaction math is authoritative.
+        const nextReviewedTotal = totals.reviewedTotal;
+        txComputedTotal = totals.reviewedTotal;
+        txConfirmedFee = nextDeliveryFeeConfirmed ? totals.safeDeliveryFee : undefined;
 
         const nextStockDeducted = shouldDeductNow
           ? true
@@ -4381,10 +4404,11 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const updatedOrder: Order = {
           ...freshData,
           items: cleanItems,
-          deliveryFee: Math.max(0, Number(nextDeliveryFee) || 0),
+          deliveryFee: totals.safeDeliveryFee,
+          deliveryFeeConfirmed: nextDeliveryFeeConfirmed,
           status: updates.newStatus,
-          reviewedDiscount: Math.max(0, Number(nextDiscount) || 0),
-          reviewedTotal: Math.max(0, Number(nextReviewedTotal) || 0),
+          reviewedDiscount: totals.safeDiscount,
+          reviewedTotal: nextReviewedTotal,
           priceReviewedByStaff: updates.priceReviewedByStaff ?? freshData.priceReviewedByStaff,
           customerApprovedTotal:
             updates.customerApprovedTotal ?? freshData.customerApprovedTotal,
@@ -4468,7 +4492,7 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'تحديث طلب',
         `طلب ${orderNumberLabel}: من (${oldStatusLabel}) إلى (${updates.newStatus})`
       );
-      return { ok: true };
+      return { ok: true, computedTotal: txComputedTotal, confirmedFee: txConfirmedFee };
     } catch (error) {
       if (error instanceof Error && error.message === 'ORDER_NOT_FOUND') {
         return { ok: false, error: 'لم يتم العثور على الطلب في قاعدة البيانات' };
@@ -4499,7 +4523,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
     orderId: string,
     updates: {
       items: OrderItem[];
-      deliveryFee: number;
+      deliveryFee?: number;
+      deliveryFeeConfirmed?: boolean;
       notes?: string;
     }
   ): Promise<{ ok: boolean; error?: string }> => {
@@ -4509,10 +4534,13 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
       newStatus: target.status,
       items: updates.items,
       deliveryFee: updates.deliveryFee,
+      deliveryFeeConfirmed: updates.deliveryFeeConfirmed,
       priceReviewedByStaff: true,
       notes:
         updates.notes?.trim() ||
-        `تعديل بنود/أسعار الطلب أو رسوم التوصيل (${updates.deliveryFee} ج.م)`,
+        (updates.deliveryFeeConfirmed === true && updates.deliveryFee !== undefined
+          ? `تأكيد تكلفة التوصيل الفعلية (${updates.deliveryFee} ج.م)`
+          : 'تعديل بنود وأسعار الطلب من لوحة الإدارة'),
     });
   };
 
@@ -5463,11 +5491,18 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const saveBanner = async (banner: Banner): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const cleanDesktopImg = sanitizeImageForFirestore(banner.imageUrl);
+    const cleanMobileImg = sanitizeImageForFirestore(banner.mobileImageUrl);
+    const mediaCheck = validateBannerMediaSize(cleanDesktopImg, cleanMobileImg);
+    if (!mediaCheck.ok) {
+      return { ok: false, error: mediaCheck.error ?? 'حجم صور البانر يتجاوز الحد الآمن.' };
+    }
     const clean = stripUndefined(
       normalizeBannerCopy({
         ...banner,
         slideDurationSec: clampBannerDurationSec(banner.slideDurationSec, 5),
-        imageUrl: sanitizeImageForFirestore(banner.imageUrl),
+        imageUrl: cleanDesktopImg,
+        mobileImageUrl: cleanMobileImg,
       })
     );
     try {
@@ -5499,6 +5534,12 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
   ): Promise<{ ok: boolean; error?: string }> => {
     const actor = currentStaff;
     if (!actor) return { ok: false, error: 'يجب تسجيل الدخول أولاً' };
+    const cleanDesktopImg = sanitizeImageForFirestore(banner.imageUrl);
+    const cleanMobileImg = sanitizeImageForFirestore(banner.mobileImageUrl);
+    const mediaCheck = validateBannerMediaSize(cleanDesktopImg, cleanMobileImg);
+    if (!mediaCheck.ok) {
+      return { ok: false, error: mediaCheck.error ?? 'حجم صور البانر يتجاوز الحد الآمن.' };
+    }
     const id = `ban-${Date.now()}`;
     const clean: Banner = stripUndefined(
       normalizeBannerCopy({
@@ -5506,7 +5547,8 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
         id,
         sortOrder: banners.length + 1,
         slideDurationSec: clampBannerDurationSec(banner.slideDurationSec, 5),
-        imageUrl: sanitizeImageForFirestore(banner.imageUrl),
+        imageUrl: cleanDesktopImg,
+        mobileImageUrl: cleanMobileImg,
       })
     );
     try {
@@ -6912,10 +6954,17 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           nextBannerIds.add(b.id);
           const prevBanner = existingBannersMap.get(b.id);
           const resolvedBannerImg = sanitizeImageForFirestore(b.imageUrl ?? prevBanner?.imageUrl);
+          const resolvedMobileImg = sanitizeImageForFirestore(
+            b.mobileImageUrl ?? prevBanner?.mobileImageUrl
+          );
           baseOps.push((batch) =>
             batch.set(
               doc(db, 'banners', b.id),
-              stripUndefined({ ...b, imageUrl: resolvedBannerImg })
+              stripUndefined({
+                ...b,
+                imageUrl: resolvedBannerImg,
+                mobileImageUrl: resolvedMobileImg,
+              })
             )
           );
         }
@@ -7204,7 +7253,9 @@ export const TabaProvider: React.FC<{ children: React.ReactNode }> = ({ children
           category: 'new_order',
           severity: 'high',
           title: `طلب جديد: ${ord.orderNumber}`,
-          message: `العميل ${ord.customerName} (${ord.zoneName}) — ${ord.items.length} أصناف بانتظار المراجعة.`,
+          message: ord.zoneName?.trim()
+            ? `العميل ${ord.customerName} (${ord.zoneName}) — ${ord.items.length} أصناف بانتظار المراجعة.`
+            : `العميل ${ord.customerName} — ${ord.items.length} أصناف (بانتظار تحديد تكلفة التوصيل).`,
           createdAt: ord.createdAt,
           targetSection: 'orders',
           targetEntityId: ord.id,

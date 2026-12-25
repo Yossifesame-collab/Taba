@@ -16,6 +16,13 @@ import { useTaba } from '../../context/TabaContext';
 import { Order, OrderItem, OrderStatus } from '../../types/taba';
 import { buildStaffOrderUpdateWhatsAppUrl } from '../../utils/whatsapp';
 import { getOrderItemKey } from '../../utils/productVariants';
+import {
+  ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT,
+  calculateOrderTotals,
+  getConfirmedOrderDeliveryFee,
+  isOrderDeliveryFeeConfirmed,
+  sanitizeOrderDiscount,
+} from '../../utils/orderDelivery';
 
 const ALL_STATUSES: OrderStatus[] = [
   'طلب جديد',
@@ -126,7 +133,11 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
   const [nextStatus, setNextStatus] = useState<OrderStatus>('طلب جديد');
   const [noteInput, setNoteInput] = useState('');
   const [discountInput, setDiscountInput] = useState<number>(0);
-  const [deliveryFeeInput, setDeliveryFeeInput] = useState<number>(0);
+  const [deliveryFeeInputStr, setDeliveryFeeInputStr] = useState<string>('');
+  const [feeConfirmFeedback, setFeeConfirmFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [customerApprovedInput, setCustomerApprovedInput] = useState<boolean>(false);
   const [editableItems, setEditableItems] = useState<OrderItem[]>([]);
   const [cancelReasonInput, setCancelReasonInput] = useState('');
@@ -149,7 +160,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
   const activeOrderSignature = activeOrder
     ? `${activeOrder.id}:${activeOrder.status}:${activeOrder.history.length}:${activeOrder.items
         .map((i) => `${i.productId}|${i.selectedSize ?? ''}|${i.quantity}|${i.internalUnitPrice}`)
-        .join(',')}:${activeOrder.deliveryFee}:${activeOrder.reviewedDiscount}:${activeOrder.customerApprovedTotal}:${activeOrder.priceReviewedByStaff}`
+        .join(',')}:${activeOrder.deliveryFee ?? ''}:${String(activeOrder.deliveryFeeConfirmed)}:${activeOrder.reviewedDiscount}:${activeOrder.customerApprovedTotal}:${activeOrder.priceReviewedByStaff}`
     : '';
 
   React.useEffect(() => {
@@ -158,9 +169,10 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
     lastOrderIdRef.current = activeOrder.id;
 
     const currentProducts = productsRef.current;
+    const confirmedFee = isOrderDeliveryFeeConfirmed(activeOrder);
     setNextStatus(activeOrder.status);
-    setDiscountInput(activeOrder.reviewedDiscount || 0);
-    setDeliveryFeeInput(activeOrder.deliveryFee || 0);
+    setDiscountInput(sanitizeOrderDiscount(activeOrder.reviewedDiscount));
+    setDeliveryFeeInputStr(confirmedFee ? String(activeOrder.deliveryFee ?? 0) : '');
     setCustomerApprovedInput(activeOrder.customerApprovedTotal);
     setEditableItems(
       activeOrder.items.map((it) => {
@@ -181,6 +193,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
       setNoteInput('');
       setItemsFeedback(null);
       setStatusFeedback(null);
+      setFeeConfirmFeedback(null);
     }
   }, [activeOrder?.id, activeOrderSignature]);
 
@@ -202,12 +215,65 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
     try {
       const res = await updateOrderItemsAndFeeByStaff(activeOrder.id, {
         items: editableItems,
-        deliveryFee: deliveryFeeInput,
       });
       setItemsFeedback(
         res.ok
-          ? { type: 'success', text: 'تم تحديث كميات وأسعار البنود ورسوم التوصيل بنجاح' }
-          : { type: 'error', text: res.error ?? 'تعذر حفظ تعديل البنود والتوصيل' }
+          ? { type: 'success', text: 'تم تحديث كميات وأسعار البنود بنجاح' }
+          : { type: 'error', text: res.error ?? 'تعذر حفظ تعديل البنود' }
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleConfirmDeliveryFee = async () => {
+    if (!activeOrder || saving) return;
+    const raw = deliveryFeeInputStr.trim();
+    if (raw === '') {
+      setFeeConfirmFeedback({
+        type: 'error',
+        text: 'يرجى إدخال تكلفة التوصيل الفعلية أولًا قبل التأكيد.',
+      });
+      return;
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      setFeeConfirmFeedback({
+        type: 'error',
+        text: 'يرجى إدخال رقم صحيح غير سالب لتكلفة التوصيل.',
+      });
+      return;
+    }
+    const cleanFee = Math.round(parsed * 100) / 100;
+    const safeDiscount = sanitizeOrderDiscount(discountInput);
+    setSaving(true);
+    setFeeConfirmFeedback(null);
+    try {
+      const res = await updateOrderByStaff(activeOrder.id, {
+        newStatus: activeOrder.status,
+        items: editableItems,
+        reviewedDiscount: safeDiscount,
+        deliveryFee: cleanFee,
+        deliveryFeeConfirmed: true,
+        priceReviewedByStaff: true,
+        notes: `تأكيد وحفظ تكلفة التوصيل الفعلية (${cleanFee} ج.م)`,
+      });
+      const resolvedFinal =
+        res.computedTotal ??
+        calculateOrderTotals({
+          items: editableItems,
+          discount: safeDiscount,
+          deliveryFee: cleanFee,
+          deliveryFeeConfirmed: true,
+        }).reviewedTotal ??
+        0;
+      setFeeConfirmFeedback(
+        res.ok
+          ? {
+              type: 'success',
+              text: `تم تأكيد وحفظ تكلفة التوصيل (${cleanFee} ج.م) وتحديث الإجمالي النهائي داخليًا إلى ${resolvedFinal} ج.م`,
+            }
+          : { type: 'error', text: res.error ?? 'تعذر تأكيد تكلفة التوصيل' }
       );
     } finally {
       setSaving(false);
@@ -221,7 +287,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
       matchedCoupon.discountType === 'percent'
         ? Math.round((sub * matchedCoupon.discountValue) / 100)
         : matchedCoupon.discountValue;
-    setDiscountInput(Math.min(sub, val));
+    setDiscountInput(sanitizeOrderDiscount(Math.min(sub, val)));
   };
 
   const handleSaveOrderUpdate = async (e: React.FormEvent) => {
@@ -233,8 +299,11 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
       return;
     }
 
-    const internalSub = calcInternalSubtotal(editableItems);
-    const totalAfterDiscount = Math.max(0, internalSub - discountInput + deliveryFeeInput);
+    const safeDiscount = sanitizeOrderDiscount(discountInput);
+    if (discountInput < 0) {
+      setStatusFeedback({ type: 'error', text: 'لا يمكن إدخال قيمة خصم سالبة.' });
+      return;
+    }
 
     setSaving(true);
     setStatusFeedback(null);
@@ -242,13 +311,11 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
       const res = await updateOrderByStaff(activeOrder.id, {
         newStatus: nextStatus,
         notes: noteInput || `تحديث الحالة إلى ${nextStatus}`,
-        reviewedDiscount: discountInput,
-        reviewedTotal: totalAfterDiscount,
+        reviewedDiscount: safeDiscount,
         priceReviewedByStaff: true,
         customerApprovedTotal: customerApprovedInput,
         cancellationReason: nextStatus === 'ملغي' ? cancelReasonInput : undefined,
         items: editableItems,
-        deliveryFee: deliveryFeeInput,
       });
       if (res.ok) {
         setNoteInput('');
@@ -274,16 +341,27 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
     setSubNote('');
   };
 
+  const activeOrderFeeConfirmed = activeOrder ? isOrderDeliveryFeeConfirmed(activeOrder) : false;
+  const activeConfirmedFee = activeOrder ? getConfirmedOrderDeliveryFee(activeOrder) : 0;
+
+  const safeDiscountDisplay = sanitizeOrderDiscount(discountInput);
+  const previewTotals = activeOrder
+    ? calculateOrderTotals({
+        items: editableItems,
+        discount: safeDiscountDisplay,
+        deliveryFee: activeOrderFeeConfirmed ? activeConfirmedFee : 0,
+        deliveryFeeConfirmed: activeOrderFeeConfirmed,
+      })
+    : undefined;
+
   const previewOrderForWa: Order | undefined = activeOrder
     ? {
         ...activeOrder,
         items: editableItems,
-        deliveryFee: deliveryFeeInput,
-        reviewedDiscount: discountInput,
-        reviewedTotal: Math.max(
-          0,
-          calcInternalSubtotal(editableItems) - discountInput + deliveryFeeInput
-        ),
+        deliveryFee: activeOrderFeeConfirmed ? activeConfirmedFee : 0,
+        deliveryFeeConfirmed: activeOrderFeeConfirmed,
+        reviewedDiscount: safeDiscountDisplay,
+        reviewedTotal: previewTotals?.reviewedTotal,
       }
     : undefined;
 
@@ -296,9 +374,10 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
   }
 
   // Dedicated Full-Page Order Details View
-  if (activeOrder && previewOrderForWa) {
-    const internalSub = calcInternalSubtotal(editableItems);
-    const computedFinalTotal = Math.max(0, internalSub - discountInput + deliveryFeeInput);
+  if (activeOrder && previewOrderForWa && previewTotals) {
+    const internalSub = previewTotals.itemsSubtotal;
+    const itemsNetAfterDiscount = previewTotals.itemsNetAfterDiscount;
+    const computedFinalTotal = previewTotals.reviewedTotal ?? itemsNetAfterDiscount;
 
     return (
       <div className="space-y-3">
@@ -400,7 +479,9 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
               <span>العنوان والتوصيل</span>
             </div>
             <div className="font-bold text-slate-900">
-              {activeOrder.zoneName}
+              {activeOrder.zoneName?.trim()
+                ? `${activeOrder.zoneName} (طلب سابق)`
+                : 'بدون تحديد منطقة مسبق'}
               {activeOrder.addressType ? ` (${activeOrder.addressType})` : ''}
             </div>
             <div className="leading-relaxed">{activeOrder.detailedAddress}</div>
@@ -445,18 +526,38 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
               <span className="text-slate-600">إجمالي المنتجات:</span>
               <strong className="tabular-nums">{internalSub} ج.م</strong>
             </div>
-            <div className="flex justify-between">
-              <span className="text-slate-600">رسوم التوصيل:</span>
-              <strong className="tabular-nums">{deliveryFeeInput} ج.م</strong>
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-slate-600">تكلفة التوصيل:</span>
+              {activeOrderFeeConfirmed ? (
+                <strong className="tabular-nums text-emerald-700">
+                  {activeConfirmedFee} ج.م (مؤكدة)
+                </strong>
+              ) : (
+                <strong className="text-amber-700 bg-amber-100 px-2 py-0.5 rounded text-[11px]">
+                  {ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT}
+                </strong>
+              )}
             </div>
             <div className="flex justify-between">
               <span className="text-slate-600">الخصم المراجع:</span>
               <strong className="tabular-nums text-[#d9273e]">- {discountInput} ج.م</strong>
             </div>
-            <div className="flex justify-between border-t border-blue-200 pt-1 text-sm font-extrabold text-[#0b347e]">
-              <span>الإجمالي النهائي:</span>
-              <span className="tabular-nums">{computedFinalTotal} ج.م</span>
-            </div>
+            {activeOrderFeeConfirmed ? (
+              <div className="flex justify-between border-t border-blue-200 pt-1 text-sm font-extrabold text-[#0b347e]">
+                <span>الإجمالي النهائي الداخلي:</span>
+                <span className="tabular-nums">{computedFinalTotal} ج.م</span>
+              </div>
+            ) : (
+              <div className="border-t border-blue-200 pt-1 space-y-0.5">
+                <div className="flex justify-between text-xs font-extrabold text-slate-800">
+                  <span>إجمالي المنتجات بعد الخصم (قبل التوصيل):</span>
+                  <span className="tabular-nums">{itemsNetAfterDiscount} ج.م</span>
+                </div>
+                <div className="text-[11px] font-bold text-amber-800">
+                  غير نهائي — بانتظار تسجيل وتأكيد تكلفة التوصيل الفعلية.
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -475,7 +576,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                   onClick={() => void handleSaveItemsAndFee()}
                   className="px-3 py-1 rounded-lg bg-slate-900 disabled:opacity-60 text-white text-[11px] font-semibold cursor-pointer no-print"
                 >
-                  {saving ? 'جاري الحفظ...' : 'حفظ تعديل البنود والتوصيل'}
+                  {saving ? 'جاري الحفظ...' : 'حفظ تعديل البنود والأسعار'}
                 </button>
               </div>
 
@@ -580,24 +681,64 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                 </table>
               </div>
 
-              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-1.5">
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs space-y-2.5">
                 <div className="flex justify-between">
                   <span>إجمالي المنتجات الداخلي:</span>
                   <strong className="tabular-nums">{calcInternalSubtotal(editableItems)} ج.م</strong>
                 </div>
-                <div className="flex justify-between items-center">
-                  <span>رسوم توصيل ({activeOrder.zoneName}):</span>
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="number"
-                      min={0}
-                      value={deliveryFeeInput}
-                      onChange={(e) => setDeliveryFeeInput(Math.max(0, Number(e.target.value) || 0))}
-                      className="w-20 rounded border border-slate-200 bg-white px-2 py-0.5 text-xs tabular-nums"
-                    />
-                    <strong>ج.م</strong>
+
+                <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-2.5 space-y-2 no-print">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-extrabold text-slate-900">
+                      تكلفة التوصيل الفعلية (داخليًا فقط):
+                    </span>
+                    {activeOrderFeeConfirmed ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[11px] font-bold">
+                        مؤكدة: {activeConfirmedFee} ج.م
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-amber-200/80 text-amber-950 text-[11px] font-bold">
+                        {ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT}
+                      </span>
+                    )}
                   </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={deliveryFeeInputStr}
+                        onChange={(e) => setDeliveryFeeInputStr(e.target.value)}
+                        placeholder="أدخل التكلفة الفعلية"
+                        className="w-32 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs tabular-nums focus:border-[#1D4ED8] focus:outline-none"
+                      />
+                      <strong>ج.م</strong>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => void handleConfirmDeliveryFee()}
+                      className="px-3.5 py-1.5 rounded-lg bg-[#0b347e] hover:bg-[#082964] disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      {activeOrderFeeConfirmed
+                        ? 'تحديث وتأكيد تكلفة التوصيل'
+                        : 'تأكيد وحفظ تكلفة التوصيل'}
+                    </button>
+                  </div>
+                  {feeConfirmFeedback && (
+                    <div
+                      className={`text-[11px] font-bold rounded-md p-2 border ${
+                        feeConfirmFeedback.type === 'error'
+                          ? 'text-[#DC2626] bg-red-50 border-red-200'
+                          : 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                      }`}
+                    >
+                      {feeConfirmFeedback.text}
+                    </div>
+                  )}
                 </div>
+
                 {activeOrder.couponCode && (
                   <div className="flex flex-wrap justify-between items-center text-[#1D4ED8] gap-2">
                     <span>
@@ -625,16 +766,17 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                     </div>
                   </div>
                 )}
-                <div className="flex justify-between border-t border-slate-200 pt-1.5 text-sm font-bold text-slate-900">
-                  <span>الإجمالي النهائي المقترح:</span>
-                  <span className="tabular-nums">
-                    {Math.max(
-                      0,
-                      calcInternalSubtotal(editableItems) - discountInput + deliveryFeeInput
-                    )}{' '}
-                    ج.م
-                  </span>
-                </div>
+                {activeOrderFeeConfirmed ? (
+                  <div className="flex justify-between border-t border-slate-200 pt-1.5 text-sm font-bold text-slate-900">
+                    <span>الإجمالي النهائي الداخلي (شامل التوصيل المؤكد):</span>
+                    <span className="tabular-nums">{computedFinalTotal} ج.م</span>
+                  </div>
+                ) : (
+                  <div className="flex justify-between border-t border-slate-200 pt-1.5 text-xs sm:text-sm font-bold text-slate-800">
+                    <span>إجمالي المنتجات بعد الخصم (قبل التوصيل):</span>
+                    <span className="tabular-nums">{itemsNetAfterDiscount} ج.م</span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -671,7 +813,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                     type="number"
                     min={0}
                     value={discountInput}
-                    onChange={(e) => setDiscountInput(Number(e.target.value) || 0)}
+                    onChange={(e) => setDiscountInput(sanitizeOrderDiscount(e.target.value))}
                     className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm tabular-nums focus:border-[#1D4ED8] focus:outline-none"
                   />
                 </div>
@@ -902,9 +1044,20 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ focusedOrderId }) => {
                   <div className="text-xs sm:text-sm text-slate-700 font-semibold">
                     {ord.customerName} · <span className="tabular-nums">{ord.customerPhone}</span>
                   </div>
-                  <div className="text-[11px] sm:text-xs text-slate-500">
-                    {ord.zoneName} · {ord.items.length} أصناف ·{' '}
-                    {ord.customerApprovedTotal ? 'موافقة العميل مسجلة' : 'بانتظار موافقة العميل'}
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] sm:text-xs text-slate-500">
+                    <span>
+                      {ord.zoneName?.trim() ? `${ord.zoneName} · ` : ''}
+                      {ord.items.length} أصناف
+                    </span>
+                    {isOrderDeliveryFeeConfirmed(ord) ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold tabular-nums">
+                        التوصيل مؤكد: {getConfirmedOrderDeliveryFee(ord)} ج.م
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                        {ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT}
+                      </span>
+                    )}
                   </div>
                 </div>
 

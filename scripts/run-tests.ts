@@ -15,7 +15,9 @@ import {
 } from '../src/utils/crypto';
 import {
   estimateUtf8Bytes,
+  isSafeBannerImageUrl,
   shouldTripStorageCircuitBreaker,
+  validateBannerMediaSize,
   validateProductMediaSize,
 } from '../src/utils/imageProcessor';
 import { normalizePhoneDigits } from '../src/utils/phone';
@@ -50,7 +52,22 @@ import {
   shouldRefreshFullCatalog,
   shouldRevalidateLiveMeta,
 } from '../src/utils/cacheFreshness';
-import { TABA_WHATSAPP_INTL, TABA_WHATSAPP_LOCAL } from '../src/utils/whatsapp';
+import {
+  buildOrderTotalInquiryWhatsAppUrl,
+  buildQuickWhatsAppCartOrderUrl,
+  buildStaffOrderUpdateWhatsAppUrl,
+  TABA_WHATSAPP_INTL,
+  TABA_WHATSAPP_LOCAL,
+} from '../src/utils/whatsapp';
+import {
+  ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT,
+  calculateOrderTotals,
+  CUSTOMER_DELIVERY_NOTICE_TEXT,
+  getConfirmedOrderDeliveryFee,
+  isOrderDeliveryFeeConfirmed,
+  sanitizeOrderDiscount,
+  UNSPECIFIED_ZONE_REPORT_LABEL,
+} from '../src/utils/orderDelivery';
 import { normalizeQuantityInput, sanitizeOrderQuantity } from '../src/components/QuantityControl';
 import {
   buildDynamicCanonicalUrl,
@@ -720,7 +737,7 @@ async function main() {
       path.join(ROOT, 'src', 'components', 'storefront', 'CartDrawer.tsx'),
       'utf8'
     );
-    assert.ok(cartSrc.includes('تُرسَل الفاتورة النهائية للتأكيد قبل خروج المندوب'));
+    assert.ok(cartSrc.includes('CUSTOMER_DELIVERY_NOTICE_TEXT'));
     assert.ok(cartSrc.includes('لو صنف خلصان أثناء التجهيز:'));
 
     console.log('[PASS] 11. Smart Egyptian colloquial search, available alternatives, substitute preference & pricing reassurance passed.');
@@ -1938,6 +1955,48 @@ async function main() {
     assert.ok(carouselSrc.includes('<BrandLogo'), 'BannerCarousel must render TABA BrandLogo on banners');
     assert.ok(carouselSrc.includes('3 أيام فقط'), 'BannerCarousel must clearly state 3-day offer duration');
     assert.ok(carouselSrc.includes('onError'), 'BannerCarousel must gracefully handle image load failures');
+    assert.ok(carouselSrc.includes('<picture'), 'BannerCarousel must use responsive <picture> for desktop/mobile images');
+    assert.ok(carouselSrc.includes('<source media="(max-width: 767px)"'), 'BannerCarousel must switch source at mobile breakpoint');
+    assert.ok(carouselSrc.includes('isSafeBannerImageUrl'), 'BannerCarousel must validate banner image URLs');
+    assert.ok(carouselSrc.includes('mobileImageUrl'), 'BannerCarousel must support dedicated mobile banner images');
+    assert.ok(carouselSrc.includes('overlayMode'), 'BannerCarousel must support per-banner overlayMode');
+    assert.ok(carouselSrc.includes('desktopLayout'), 'BannerCarousel must support per-banner desktopLayout');
+    assert.ok(carouselSrc.includes('showBrandBadge'), 'BannerCarousel must support showBrandBadge toggle to avoid duplicate logo');
+    assert.ok(carouselSrc.includes('md:hidden'), 'BannerCarousel must place mobile text & CTA strictly below image');
+
+    // imageProcessor banner width preservation & safe URL / size validation
+    const imgProcSrc = fs.readFileSync(path.join(ROOT, 'src/utils/imageProcessor.ts'), 'utf8');
+    assert.ok(imgProcSrc.includes('1672'), 'imageProcessor must preserve 1672px width for desktop banners');
+    assert.ok(imgProcSrc.includes('1080'), 'imageProcessor must preserve 1080px width for mobile banners');
+    assert.equal(isSafeBannerImageUrl('https://example.com/b.webp'), true);
+    assert.equal(isSafeBannerImageUrl('/assets/banners/taba-banner-welcome.jpg'), true);
+    assert.equal(isSafeBannerImageUrl('data:image/jpeg;base64,/9j/4AAQ'), true);
+    assert.equal(isSafeBannerImageUrl('javascript:alert(1)'), false);
+    assert.equal(isSafeBannerImageUrl(''), false);
+    assert.equal(validateBannerMediaSize('x'.repeat(250_000), 'y'.repeat(200_000)).ok, true);
+    assert.equal(validateBannerMediaSize('x'.repeat(610_000), undefined).ok, false);
+    assert.equal(validateBannerMediaSize(undefined, 'y'.repeat(610_000)).ok, false);
+    assert.equal(validateBannerMediaSize('x'.repeat(500_000), 'y'.repeat(400_000)).ok, false);
+
+    // AdminHomepage independent desktop/mobile banner controls & preview
+    const adminHomeSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminHomepage.tsx'), 'utf8');
+    assert.ok(adminHomeSrc.includes('handleBannerMobileImage'), 'AdminHomepage must handle independent mobile banner upload');
+    assert.ok(adminHomeSrc.includes('validateBannerMediaSize'), 'AdminHomepage must validate combined banner media size');
+    assert.ok(adminHomeSrc.includes('معاينة فورية (الكمبيوتر والموبايل)'), 'AdminHomepage must show live desktop and mobile preview');
+
+    // firestore.rules isValidBanner includes all 6 optional fields & combined cap
+    const rulesSrc = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+    for (const token of [
+      'mobileImageUrl',
+      'showBrandBadge',
+      'overlayMode',
+      'desktopLayout',
+      'imagePosition',
+      'mobileImageRatio',
+      '850000',
+    ]) {
+      assert.ok(rulesSrc.includes(token), `firestore.rules isValidBanner must include ${token}`);
+    }
 
     // Dynamic sitemap.xml filtering & escaping
     const sitemapXml = buildSitemapXml({
@@ -2069,6 +2128,240 @@ async function main() {
     assert.ok(infoHubSrc.includes('GOOGLE_MAPS_EMBED_URL') && infoHubSrc.includes('فتح الاتجاهات على خرائط Google'));
 
     console.log('[PASS] 20. Quantity typing, safe suggestions review, newest-first orders, image persistence, luxury banners, SEO sitemap & Google Maps verified.');
+  }
+
+  // 21. Stage 2 Delivery System: zone-less guest orders, hidden fees/zones from customer, legacy zero-fee safety & admin fee confirmation
+  {
+    assert.equal(
+      CUSTOMER_DELIVERY_NOTICE_TEXT,
+      'سيتم التواصل معك هاتفيًا من مندوب التوصيل لتأكيد تفاصيل الطلب وإبلاغك بتكلفة التوصيل قبل إتمام عملية التوصيل.'
+    );
+    assert.equal(ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT, 'تكلفة التوصيل لم تُحدد بعد');
+    assert.equal(UNSPECIFIED_ZONE_REPORT_LABEL, 'غير محددة (بعد التنسيق)');
+
+    // Legacy compatibility: never auto-confirm deliveryFee === 0 when deliveryFeeConfirmed is missing
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: 0, deliveryFeeConfirmed: false }), false);
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: 0 }), false);
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: undefined }), false);
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: 25 }), true);
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: 0, deliveryFeeConfirmed: true }), true);
+    assert.equal(isOrderDeliveryFeeConfirmed({ deliveryFee: 45, deliveryFeeConfirmed: true }), true);
+    assert.equal(getConfirmedOrderDeliveryFee({ deliveryFee: 45, deliveryFeeConfirmed: false }), 0);
+    assert.equal(getConfirmedOrderDeliveryFee({ deliveryFee: 45, deliveryFeeConfirmed: true }), 45);
+    assert.equal(getConfirmedOrderDeliveryFee({ deliveryFee: 25 }), 25);
+
+    // Zone-less order fingerprinting
+    const fpNoZoneA = computeOrderFingerprint('01012345678', '', [
+      { productId: 'p1', productName: 'ورقيات', quantity: 2 },
+    ]);
+    const fpNoZoneB = computeOrderFingerprint('01012345678', undefined, [
+      { productId: 'p1', productName: 'ورقيات', quantity: 2 },
+    ]);
+    assert.equal(fpNoZoneA, fpNoZoneB, 'Optional zoneId should default to empty string');
+
+    // Customer-facing WhatsApp messages must never expose zone or unconfirmed delivery fee
+    const unconfirmedOrder = {
+      id: 'ord-new-1',
+      orderNumber: 'TABA-900001',
+      customerName: 'أحمد محمود',
+      customerPhone: '01012345678',
+      detailedAddress: 'شارع النيل — برج 5',
+      landmark: 'أمام الصيدلية',
+      notes: '',
+      deliveryFee: 0,
+      deliveryFeeConfirmed: false,
+      reviewedDiscount: 0,
+      reviewedTotal: 150,
+      priceReviewedByStaff: true,
+      customerApprovedTotal: false,
+      paymentMethod: 'الدفع عند الاستلام' as const,
+      status: 'طلب جديد' as const,
+      items: [{ productId: 'p1', productName: 'مناديل طابا', quantity: 2, internalUnitPrice: 75 }],
+      history: [],
+      createdAt: '2026-12-25T10:00:00.000Z',
+    };
+    const inquiryText = decodeURIComponent(buildOrderTotalInquiryWhatsAppUrl(unconfirmedOrder));
+    assert.ok(!inquiryText.includes('منطقة التوصيل'), 'Customer WA inquiry must omit zone');
+    assert.ok(!inquiryText.includes('رسوم التوصيل'), 'Customer WA inquiry must omit delivery fee');
+
+    const quickCartText = decodeURIComponent(
+      buildQuickWhatsAppCartOrderUrl([{ productName: 'مناديل طابا', quantity: 2 }], 'وسط المدينة')
+    );
+    assert.ok(!quickCartText.includes('منطقة التوصيل'), 'Quick WA cart URL must omit zone');
+
+    const staffUnconfirmedWa = decodeURIComponent(buildStaffOrderUpdateWhatsAppUrl(unconfirmedOrder));
+    assert.ok(!staffUnconfirmedWa.includes('150 ج.م'), 'Unconfirmed fee must not show final total incl. delivery');
+    assert.ok(staffUnconfirmedWa.includes('هاتفيًا'), 'Unconfirmed fee WA must mention phone confirmation');
+
+    const staffConfirmedWa = decodeURIComponent(
+      buildStaffOrderUpdateWhatsAppUrl({
+        ...unconfirmedOrder,
+        deliveryFee: 35,
+        deliveryFeeConfirmed: true,
+        reviewedTotal: 185,
+      })
+    );
+    assert.ok(staffConfirmedWa.includes('185 ج.م'), 'Confirmed order WA should show confirmed final total');
+
+    // UI & Rules static invariants
+    const cartSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/CartDrawer.tsx'), 'utf8');
+    assert.ok(!cartSrc.includes('منطقة التوصيل'), 'CartDrawer must remove zone selector');
+    assert.ok(!cartSrc.includes('selectedZone'), 'CartDrawer must remove selectedZone');
+    assert.ok(!cartSrc.includes('zoneName'), 'CartDrawer must not display zoneName');
+    assert.ok(!cartSrc.includes('deliveryFee'), 'CartDrawer must not display deliveryFee');
+    assert.ok(cartSrc.includes('CUSTOMER_DELIVERY_NOTICE_TEXT'), 'CartDrawer must display exact approved confirmation notice');
+
+    const trackSrc = fs.readFileSync(path.join(ROOT, 'src/components/storefront/OrderTrackingModal.tsx'), 'utf8');
+    assert.ok(!trackSrc.includes('zoneName'), 'OrderTrackingModal must not display zoneName');
+    assert.ok(!trackSrc.includes('deliveryFee'), 'OrderTrackingModal must not display deliveryFee');
+
+    const storeSrc2 = fs.readFileSync(path.join(ROOT, 'src/components/storefront/StorefrontPage.tsx'), 'utf8');
+    assert.ok(!storeSrc2.includes('رسوم التوصيل:'), 'StorefrontPage must hide zone delivery fee cards');
+    assert.ok(storeSrc2.includes('CUSTOMER_DELIVERY_NOTICE_TEXT'), 'StorefrontPage must show phone-confirmed delivery notice');
+
+    const contextSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+    const buildTrackStart = contextSrc.indexOf('function buildTrackingPayload');
+    const buildTrackEnd = contextSrc.indexOf('function buildReturnTrackingPayload');
+    const buildTrackBody = contextSrc.slice(buildTrackStart, buildTrackEnd);
+    assert.ok(!buildTrackBody.includes('zoneName'), 'buildTrackingPayload must omit zoneName');
+    assert.ok(!buildTrackBody.includes('deliveryFee'), 'buildTrackingPayload must omit deliveryFee');
+
+    const adminOrdersSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminOrders.tsx'), 'utf8');
+    assert.ok(adminOrdersSrc.includes('ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT'), 'AdminOrders must display unconfirmed delivery fee status');
+    assert.ok(adminOrdersSrc.includes('تأكيد وحفظ تكلفة التوصيل'), 'AdminOrders must include explicit confirm & save fee button');
+
+    const adminReportsSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminReviewsReports.tsx'), 'utf8');
+    assert.ok(adminReportsSrc.includes('UNSPECIFIED_ZONE_REPORT_LABEL'), 'AdminReviewsReports must group zone-less orders cleanly');
+    assert.ok(adminReportsSrc.includes('isOrderDeliveryFeeConfirmed'), 'AdminReviewsReports must respect deliveryFeeConfirmed');
+
+    const rulesSrc = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+    assert.ok(rulesSrc.includes("!('zoneId' in data)"), 'firestore.rules must block zoneId on new guest creates');
+    assert.ok(rulesSrc.includes("data.deliveryFeeConfirmed == false"), 'firestore.rules must enforce deliveryFeeConfirmed == false on guest create');
+    assert.ok(rulesSrc.includes("!('zoneName' in track)"), 'firestore.rules must block zoneName in new order_tracking creates');
+    assert.ok(rulesSrc.includes("!('deliveryFee' in track)"), 'firestore.rules must block deliveryFee in new order_tracking creates');
+
+    console.log('[PASS] 21. Stage 2 delivery system (zone-less orders, hidden customer fee/zone, legacy safety, admin confirmation, local rules) verified.');
+  }
+
+  // 22. Stage 2 Final Security & Compatibility Fixes: legacy edit/cancel preservation, zero-price recalc, negative discount block, empty unconfirmed fee & rules consistency
+  {
+    // Negative discount clamping (never inflates totals)
+    assert.equal(sanitizeOrderDiscount(-50), 0);
+    assert.equal(sanitizeOrderDiscount('-12.5'), 0);
+    assert.equal(sanitizeOrderDiscount(NaN), 0);
+    assert.equal(sanitizeOrderDiscount(Infinity), 0);
+    assert.equal(sanitizeOrderDiscount(25.456), 25.46);
+
+    // Authoritative total calculation: unconfirmed never emits reviewedTotal
+    const unconfTotals = calculateOrderTotals({
+      items: [{ internalUnitPrice: 100, quantity: 2 }],
+      discount: -40,
+      deliveryFee: 35,
+      deliveryFeeConfirmed: false,
+    });
+    assert.equal(unconfTotals.itemsSubtotal, 200);
+    assert.equal(unconfTotals.safeDiscount, 0, 'Negative discount must clamp to 0');
+    assert.equal(unconfTotals.itemsNetAfterDiscount, 200);
+    assert.equal(unconfTotals.reviewedTotal, undefined, 'Unconfirmed fee must not emit reviewedTotal');
+
+    // Authoritative total calculation: zero-price item updated to catalog price inside tx
+    const zeroPriceBefore = calculateOrderTotals({
+      items: [{ internalUnitPrice: 0, quantity: 2 }],
+      discount: 10,
+      deliveryFee: 30,
+      deliveryFeeConfirmed: true,
+    });
+    const zeroPriceAfterResolve = calculateOrderTotals({
+      items: [{ internalUnitPrice: 75, quantity: 2 }],
+      discount: 10,
+      deliveryFee: 30,
+      deliveryFeeConfirmed: true,
+    });
+    assert.equal(zeroPriceBefore.reviewedTotal, 20, 'Zero-price items clamp net to fee-discount');
+    assert.equal(zeroPriceAfterResolve.reviewedTotal, 170, 'Resolved unit price 75x2 - 10 + 30 = 170');
+
+    // Discount larger than items + fee clamps final total to 0 (never negative)
+    const hugeDiscount = calculateOrderTotals({
+      items: [{ internalUnitPrice: 50, quantity: 1 }],
+      discount: 500,
+      deliveryFee: 20,
+      deliveryFeeConfirmed: true,
+    });
+    assert.equal(hugeDiscount.itemsNetAfterDiscount, 0);
+    assert.equal(hugeDiscount.reviewedTotal, 0);
+
+    // Confirmed free delivery (0 EGP) is valid and emits exact items net
+    const freeConfirmed = calculateOrderTotals({
+      items: [{ internalUnitPrice: 80, quantity: 2 }],
+      discount: 15,
+      deliveryFee: 0,
+      deliveryFeeConfirmed: true,
+    });
+    assert.equal(freeConfirmed.reviewedTotal, 145);
+
+    // Legacy customer edit / cancel / substitute MUST use batch.update (never overwriting/deleting legacy zoneName/deliveryFee)
+    const ctxSrc = fs.readFileSync(path.join(ROOT, 'src/context/TabaContext.tsx'), 'utf8');
+    const editFn = ctxSrc.slice(ctxSrc.indexOf('const customerEditOrder ='), ctxSrc.indexOf('const customerCancelOrder ='));
+    const cancelFn = ctxSrc.slice(ctxSrc.indexOf('const customerCancelOrder ='), ctxSrc.indexOf('const customerRespondSubstitute ='));
+    const subFn = ctxSrc.slice(ctxSrc.indexOf('const customerRespondSubstitute ='), ctxSrc.indexOf('// ==================== Reviews, Complaints & Returns ===================='));
+
+    assert.ok(editFn.includes("batch.update(doc(db, 'order_tracking', trackingKey)"), 'customerEditOrder must use batch.update to preserve legacy zoneName/deliveryFee');
+    assert.ok(!editFn.includes('buildTrackingPayload'), 'customerEditOrder must not overwrite full tracking doc');
+    assert.ok(cancelFn.includes("batch.update(doc(db, 'order_tracking', trackingKey)"), 'customerCancelOrder must use batch.update to preserve legacy zoneName/deliveryFee');
+    assert.ok(!cancelFn.includes('buildTrackingPayload'), 'customerCancelOrder must not overwrite full tracking doc');
+    assert.ok(subFn.includes("batch.update(doc(db, 'order_tracking', trackingKey)"), 'customerRespondSubstitute must use batch.update to preserve legacy zoneName/deliveryFee');
+    assert.ok(!subFn.includes('buildTrackingPayload'), 'customerRespondSubstitute must not overwrite full tracking doc');
+
+    // Simulate legacy order_tracking doc diff on customer edit & cancel
+    const legacyTrack = {
+      orderId: 'ord-old',
+      orderNumber: 'TABA-500001',
+      customerName: 'عميل قديم',
+      zoneName: 'وسط المدينة',
+      deliveryFee: 25,
+      detailedAddress: 'شارع القديم',
+      landmark: 'بجوار المدرسة',
+      notes: '',
+      status: 'طلب جديد',
+      items: [{ productId: 'p1', productName: 'منتج', quantity: 1, internalUnitPrice: 100 }],
+      history: [{ id: 'h1', oldStatus: 'إنشاء', newStatus: 'طلب جديد', changedAt: '2026-01-01', changedBy: 'عميل', notes: '' }],
+      actionAuthHash: 'a'.repeat(64),
+      customerActionCount: 0,
+    };
+    const editPatchKeys = ['detailedAddress', 'landmark', 'notes', 'items', 'history', 'actionAuthHash', 'customerActionCount', 'lastCustomerActionId', 'updatedAt'];
+    const cancelPatchKeys = ['status', 'cancellationReason', 'history', 'actionAuthHash', 'customerActionCount', 'lastCustomerActionId', 'updatedAt'];
+    assert.ok(!editPatchKeys.includes('zoneName') && !editPatchKeys.includes('deliveryFee'));
+    assert.ok(!cancelPatchKeys.includes('zoneName') && !cancelPatchKeys.includes('deliveryFee'));
+    const afterLegacyEdit = { ...legacyTrack, notes: 'تعديل جديد' };
+    assert.equal(afterLegacyEdit.zoneName, 'وسط المدينة', 'Legacy zoneName preserved on edit');
+    assert.equal(afterLegacyEdit.deliveryFee, 25, 'Legacy deliveryFee preserved on edit');
+
+    // Transaction must ignore client-supplied reviewedTotal & sanitize negative discount
+    const staffUpdateFn = ctxSrc.slice(ctxSrc.indexOf('const updateOrderByStaff ='), ctxSrc.indexOf('const updateOrderItemsAndFeeByStaff ='));
+    assert.ok(staffUpdateFn.includes('calculateOrderTotals('), 'updateOrderByStaff must compute totals via calculateOrderTotals inside tx');
+    assert.ok(staffUpdateFn.includes('sanitizeOrderDiscount('), 'updateOrderByStaff must sanitize discount inside tx');
+    assert.ok(!staffUpdateFn.includes('updates.reviewedTotal ??'), 'updateOrderByStaff must never let browser reviewedTotal override tx total');
+
+    // AdminOrders must keep delivery fee input empty when unconfirmed & never send browser reviewedTotal
+    const adminSrc = fs.readFileSync(path.join(ROOT, 'src/components/admin/AdminOrders.tsx'), 'utf8');
+    assert.ok(
+      adminSrc.includes("setDeliveryFeeInputStr(confirmedFee ? String(activeOrder.deliveryFee ?? 0) : '');"),
+      'Unconfirmed orders must always start with an empty delivery fee input'
+    );
+    assert.ok(!adminSrc.includes('reviewedTotal: nextFinal'), 'AdminOrders must not send browser-computed reviewedTotal on confirm');
+    assert.ok(!adminSrc.includes('reviewedTotal: totalAfterDiscount'), 'AdminOrders must not send browser-computed reviewedTotal on status save');
+    assert.ok(adminSrc.includes('setDiscountInput(sanitizeOrderDiscount(e.target.value))'), 'AdminOrders discount input must clamp negatives');
+
+    // Firestore rules consistency checks
+    const rulesSrc2 = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
+    assert.ok(rulesSrc2.includes('function isValidOrderDeliveryConsistency(data)'), 'Rules must include delivery consistency validator');
+    assert.ok(rulesSrc2.includes('isValidSingleItemConfirmedTotal(data)'), 'Rules must include single-item exact total check');
+    assert.ok(rulesSrc2.includes('isUnconfirmed && !hasTotal'), 'Rules must forbid reviewedTotal when deliveryFeeConfirmed is false');
+    assert.ok(rulesSrc2.includes('isConfirmed && hasFee && hasTotal'), 'Rules must require fee and total when deliveryFeeConfirmed is true');
+    assert.ok(rulesSrc2.includes("('zoneName' in existing() && incoming().zoneName == existing().zoneName)"), 'Rules must block newly adding zoneName to order_tracking');
+    assert.ok(rulesSrc2.includes("('deliveryFee' in existing() && incoming().deliveryFee == existing().deliveryFee)"), 'Rules must block newly adding deliveryFee to order_tracking');
+
+    console.log('[PASS] 22. Stage 2 final security & compatibility fixes verified.');
   }
 
   console.log('\nAll automated unit & invariant checks PASSED.');

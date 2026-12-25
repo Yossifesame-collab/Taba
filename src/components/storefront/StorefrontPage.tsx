@@ -43,6 +43,7 @@ import { resolveSiteTheme } from '../../utils/themePresets';
 import { isProductPublishedToStorefront } from '../../utils/productVariants';
 import { getSmartAlternatives, scoreSmartProductSearch } from '../../utils/smartSearch';
 import { buildGeneralWhatsAppUrl } from '../../utils/whatsapp';
+import { CUSTOMER_DELIVERY_NOTICE_TEXT } from '../../utils/orderDelivery';
 import {
   buildDynamicCanonicalUrl,
   DEFAULT_GOOGLE_MAPS_URL,
@@ -93,7 +94,6 @@ export const StorefrontPage: React.FC = () => {
   const {
     products,
     categories,
-    zones,
     settings,
     setCurrentView,
     orderStatusAlerts,
@@ -1209,31 +1209,32 @@ export const StorefrontPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-              {zones.map((z) => (
-                <div
-                  key={z.id}
-                  className={`${resolvedTheme.cardRadius} border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#16203a] p-4 space-y-2 shadow-[0_6px_18px_rgba(20,45,90,0.045)] ${
-                    !z.isActive ? 'opacity-70' : ''
-                  }`}
-                >
-                  <div className="inline-flex items-center gap-1.5 text-sm font-bold">
-                    <MapPin className="w-4 h-4 text-[#d9273e] shrink-0" />
-                    <span>{z.name}</span>
+            <div className={`${resolvedTheme.cardRadius} border border-[#d6e2f5] dark:border-[#29365a] bg-gradient-to-l from-[#f5f8ff] via-white to-white dark:from-[#16203a] dark:to-[#121a30] p-5 sm:p-6 shadow-[0_6px_18px_rgba(20,45,90,0.045)]`}>
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-5 items-center">
+                <div className="md:col-span-7 space-y-2">
+                  <div className="inline-flex items-center gap-2 text-xs font-extrabold text-[#0b347e] dark:text-blue-300">
+                    <Truck className="w-4 h-4 text-[#d9273e] shrink-0" />
+                    <span>توصيل مرن وتنسيق مباشر قبل الإتمام</span>
                   </div>
-                  <div className="text-xs text-[#69758d] dark:text-[#9aa8c7]">
-                    رسوم التوصيل:{' '}
-                    <strong className="tabular-nums text-[#17243e] dark:text-white">
-                      {z.fee} ج.م
-                    </strong>
+                  <p className="text-sm sm:text-base font-bold text-[#17243e] dark:text-white leading-relaxed">
+                    {CUSTOMER_DELIVERY_NOTICE_TEXT}
+                  </p>
+                </div>
+                <div className="md:col-span-5 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="rounded-xl border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#0d1424] p-3 space-y-1">
+                    <div className="font-extrabold text-[#0b347e] dark:text-blue-300">عنوانك التفصيلي فقط</div>
+                    <div className="text-[#69758d] dark:text-[#9aa8c7] leading-relaxed">
+                      أدخل اسمك، رقم هاتفك، العنوان التفصيلي، والعلامة المميزة لتسهيل الوصول إليك.
+                    </div>
                   </div>
-                  <div className="text-xs text-[#69758d] dark:text-[#9aa8c7]">{z.minOrderNote}</div>
-                  <div className="text-xs text-[#69758d] dark:text-[#9aa8c7] flex items-center gap-1.5 pt-1">
-                    <Truck className={`w-3.5 h-3.5 ${resolvedTheme.primaryText}`} />
-                    <span>{z.isActive ? z.deliveryHours : 'متوقف حاليًا'}</span>
+                  <div className="rounded-xl border border-[#e7ecf5] dark:border-[#29365a] bg-white dark:bg-[#0d1424] p-3 space-y-1">
+                    <div className="font-extrabold text-[#0b347e] dark:text-blue-300">الدفع عند الاستلام</div>
+                    <div className="text-[#69758d] dark:text-[#9aa8c7] leading-relaxed">
+                      يتم إبلاغك بتكلفة التوصيل الفعلية هاتفيًا قبل إتمام عملية التوصيل.
+                    </div>
                   </div>
                 </div>
-              ))}
+              </div>
             </div>
 
             {/* Verified Store Location & Embedded Google Map */}

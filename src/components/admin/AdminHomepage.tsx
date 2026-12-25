@@ -6,11 +6,13 @@ import {
   FileText,
   ImagePlus,
   Layout,
+  Monitor,
   Palette,
   Plus,
   RefreshCw,
   RotateCcw,
   Sliders,
+  Smartphone,
   Sparkles,
   Star,
   Trash2,
@@ -18,8 +20,21 @@ import {
 } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { INITIAL_BANNERS, INITIAL_SETTINGS } from '../../data/tabaSeed';
-import { Banner, BannerDisplayMode, SiteThemePreset } from '../../types/taba';
-import { uploadImageWithFallback } from '../../utils/imageProcessor';
+import {
+  Banner,
+  BannerDesktopLayout,
+  BannerDisplayMode,
+  BannerImagePosition,
+  BannerMobileImageRatio,
+  BannerOverlayMode,
+  SiteThemePreset,
+} from '../../types/taba';
+import {
+  formatBytes,
+  isSafeBannerImageUrl,
+  uploadImageWithFallback,
+  validateBannerMediaSize,
+} from '../../utils/imageProcessor';
 import {
   clampBannerDurationSec,
   MAX_BANNER_DURATION_SEC,
@@ -97,6 +112,7 @@ export const AdminHomepage: React.FC = () => {
   const [showNewBannerForm, setShowNewBannerForm] = useState(false);
   const [durationDrafts, setDurationDrafts] = useState<Record<string, number>>({});
   const [busyBannerId, setBusyBannerId] = useState<string | null>(null);
+  const [uploadingBannerSlot, setUploadingBannerSlot] = useState<'desktop' | 'mobile' | null>(null);
   const [confirmDeleteBannerId, setConfirmDeleteBannerId] = useState<string | null>(null);
   const [bannerFeedback, setBannerFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -120,13 +136,54 @@ export const AdminHomepage: React.FC = () => {
   const handleBannerImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !editingBanner) return;
-    const res = await uploadImageWithFallback(file, 'banners');
-    setEditingBanner({ ...editingBanner, imageUrl: res.url });
+    setUploadingBannerSlot('desktop');
+    setBannerFeedback(null);
+    try {
+      const res = await uploadImageWithFallback(file, 'banners', { variant: 'desktop' });
+      setEditingBanner((prev) => (prev ? { ...prev, imageUrl: res.url } : prev));
+      setBannerFeedback({
+        ok: true,
+        text: `تم تجهيز صورة الكمبيوتر (${formatBytes(res.url.length)}) — اضغط «حفظ التعديلات» لتطبيقها.`,
+      });
+    } catch {
+      setBannerFeedback({ ok: false, text: 'تعذر معالجة صورة الكمبيوتر. جرّب ملفًا آخر.' });
+    } finally {
+      setUploadingBannerSlot(null);
+      e.target.value = '';
+    }
+  };
+
+  const handleBannerMobileImage = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !editingBanner) return;
+    setUploadingBannerSlot('mobile');
+    setBannerFeedback(null);
+    try {
+      const res = await uploadImageWithFallback(file, 'banners', { variant: 'mobile' });
+      setEditingBanner((prev) => (prev ? { ...prev, mobileImageUrl: res.url } : prev));
+      setBannerFeedback({
+        ok: true,
+        text: `تم تجهيز صورة الموبايل (${formatBytes(res.url.length)}) — اضغط «حفظ التعديلات» لتطبيقها.`,
+      });
+    } catch {
+      setBannerFeedback({ ok: false, text: 'تعذر معالجة صورة الموبايل. جرّب ملفًا آخر.' });
+    } finally {
+      setUploadingBannerSlot(null);
+      e.target.value = '';
+    }
   };
 
   const handleSaveBanner = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingBanner) return;
+    const sizeCheck = validateBannerMediaSize(editingBanner.imageUrl, editingBanner.mobileImageUrl);
+    if (!sizeCheck.ok) {
+      setBannerFeedback({
+        ok: false,
+        text: sizeCheck.error ?? 'حجم صور البانر يتجاوز الحد الآمن للحفظ.',
+      });
+      return;
+    }
     setBusyBannerId(editingBanner.id);
     setBannerFeedback(null);
     const safeBanner: Banner = {
@@ -192,6 +249,11 @@ export const AdminHomepage: React.FC = () => {
       offerExpiresAt: newIsOffer ? expiryIso : undefined,
       isActive: true,
       themeTone: newTone,
+      showBrandBadge: false,
+      overlayMode: 'none',
+      desktopLayout: 'overlay-right',
+      imagePosition: 'left',
+      mobileImageRatio: 'auto',
     });
     if (!res.ok) {
       setBannerFeedback({ ok: false, text: res.error ?? 'تعذر إضافة البانر.' });
@@ -1283,6 +1345,10 @@ export const AdminHomepage: React.FC = () => {
                       <span>مدة الظهور: {b.slideDurationSec} ثوانٍ</span>
                       <span>·</span>
                       <span>{b.isActive ? 'مفعل' : 'متوقف'}</span>
+                      <span>·</span>
+                      <span className={b.mobileImageUrl ? 'text-emerald-700 font-semibold' : 'text-slate-500'}>
+                        {b.mobileImageUrl ? 'صورة موبايل مستقلة' : 'موبايل: نفس صورة الكمبيوتر'}
+                      </span>
                       {b.isOfferBanner && (
                         <>
                           <span>·</span>
@@ -1298,6 +1364,31 @@ export const AdminHomepage: React.FC = () => {
                     </div>
                     <div className="text-sm font-bold text-slate-900">{b.title}</div>
                     <div className="text-xs text-slate-600">{b.subtitle}</div>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+                      <span>
+                        التخطيط:{' '}
+                        {b.desktopLayout === 'split-right'
+                          ? 'مقسوم (نص يمين + صورة يسار)'
+                          : b.desktopLayout === 'below'
+                            ? 'النص أسفل الصورة'
+                            : b.desktopLayout === 'image-only'
+                              ? 'صورة فقط'
+                              : 'نص في المساحة اليمنى'}
+                      </span>
+                      <span>·</span>
+                      <span>
+                        الطبقة خلف النص:{' '}
+                        {b.overlayMode === 'subtle'
+                          ? 'خفيفة'
+                          : b.overlayMode === 'medium'
+                            ? 'متوسطة'
+                            : b.overlayMode === 'strong'
+                              ? 'قوية'
+                              : 'بدون'}
+                      </span>
+                      <span>·</span>
+                      <span>الشعار: {b.showBrandBadge ? 'ظاهر' : 'مخفي'}</span>
+                    </div>
                   </div>
                 </div>
 
@@ -1547,62 +1638,499 @@ export const AdminHomepage: React.FC = () => {
                     <option value="crimson">أحمر عروض</option>
                   </select>
                 </div>
-                <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
-                  {editingBanner.imageUrl && (
-                    <img
-                      src={editingBanner.imageUrl}
-                      alt={editingBanner.title}
-                      className="w-28 h-16 rounded-lg object-cover border border-slate-200"
-                    />
-                  )}
-                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-200 bg-white text-xs font-semibold cursor-pointer">
-                    <ImagePlus className="w-4 h-4 text-[#1D4ED8]" />
-                    <span>رفع صورة خلفية جديدة (WebP)</span>
-                    <input type="file" accept="image/*" onChange={handleBannerImage} className="hidden" />
-                  </label>
-                  {INITIAL_BANNERS.find((sb) => sb.id === editingBanner.id)?.imageUrl && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditingBanner({
-                          ...editingBanner,
-                          imageUrl: INITIAL_BANNERS.find((sb) => sb.id === editingBanner.id)?.imageUrl,
-                        })
-                      }
-                      className="text-xs text-[#1D4ED8] underline cursor-pointer"
-                    >
-                      استعادة الصورة الافتراضية
-                    </button>
-                  )}
-                  {editingBanner.imageUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingBanner({ ...editingBanner, imageUrl: undefined })}
-                      className="text-xs text-[#DC2626] underline cursor-pointer"
-                    >
-                      إزالة الصورة
-                    </button>
-                  )}
-                </div>
-              </div>
+                {/* Desktop & Mobile Independent Images */}
+                {(() => {
+                  const mediaStatus = validateBannerMediaSize(
+                    editingBanner.imageUrl,
+                    editingBanner.mobileImageUrl
+                  );
+                  const desktopSize = editingBanner.imageUrl?.length ?? 0;
+                  const mobileSize = editingBanner.mobileImageUrl?.length ?? 0;
+                  const defaultDesktop = INITIAL_BANNERS.find(
+                    (sb) => sb.id === editingBanner.id
+                  )?.imageUrl;
+                  const ratioPct = Math.min(100, Math.round((mediaStatus.totalChars / 850_000) * 100));
+                  const previewToneBg =
+                    editingBanner.themeTone === 'navy'
+                      ? 'bg-[#081c45]'
+                      : editingBanner.themeTone === 'slate'
+                        ? 'bg-[#0e3a8a]'
+                        : editingBanner.themeTone === 'crimson'
+                          ? 'bg-[#7a1020]'
+                          : 'bg-[#0b347e]';
+                  const previewScrim =
+                    editingBanner.overlayMode === 'subtle'
+                      ? 'bg-gradient-to-l from-[#081c45]/60 via-[#0b347e]/25 to-transparent'
+                      : editingBanner.overlayMode === 'medium'
+                        ? 'bg-gradient-to-l from-[#081c45]/78 via-[#0b347e]/42 to-transparent'
+                        : editingBanner.overlayMode === 'strong'
+                          ? 'bg-gradient-to-l from-[#081c45]/92 via-[#0b347e]/68 to-transparent'
+                          : '';
+                  const previewObjPos =
+                    editingBanner.imagePosition === 'center'
+                      ? 'object-center'
+                      : editingBanner.imagePosition === 'right'
+                        ? 'object-right'
+                        : 'object-left';
+                  const previewDesktopImg =
+                    editingBanner.imageUrl && isSafeBannerImageUrl(editingBanner.imageUrl)
+                      ? editingBanner.imageUrl
+                      : editingBanner.mobileImageUrl && isSafeBannerImageUrl(editingBanner.mobileImageUrl)
+                        ? editingBanner.mobileImageUrl
+                        : undefined;
+                  const previewMobileImg =
+                    editingBanner.mobileImageUrl && isSafeBannerImageUrl(editingBanner.mobileImageUrl)
+                      ? editingBanner.mobileImageUrl
+                      : previewDesktopImg;
+                  const previewShowBadge = previewDesktopImg
+                    ? Boolean(editingBanner.showBrandBadge)
+                    : editingBanner.showBrandBadge !== false;
+                  const previewLayout = editingBanner.desktopLayout ?? 'overlay-right';
+                  const previewMobileRatioClass =
+                    editingBanner.mobileImageRatio === '4/3'
+                      ? 'aspect-[4/3]'
+                      : editingBanner.mobileImageRatio === '1/1'
+                        ? 'aspect-square'
+                        : editingBanner.mobileImageRatio === '16/9'
+                          ? 'aspect-[16/9]'
+                          : '';
 
-              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={editingBanner.isActive}
-                  onChange={(e) =>
-                    setEditingBanner({ ...editingBanner, isActive: e.target.checked })
-                  }
-                />
-                <span>تفعيل ظهور البانر على الموقع</span>
-              </label>
+                  return (
+                    <>
+                      <div className="sm:col-span-2 grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Desktop image card */}
+                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                              <Monitor className="w-4 h-4 text-[#1D4ED8]" />
+                              <span>صورة الكمبيوتر</span>
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums">
+                              {desktopSize > 0 ? formatBytes(desktopSize) : 'غير مرفوعة'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            المقاس الموصى به: <strong dir="ltr">1672×941</strong> (نسبة <span dir="ltr">16:9</span>) — تُعرض كاملة دون قص.
+                          </p>
+                          {editingBanner.imageUrl && (
+                            <img
+                              src={editingBanner.imageUrl}
+                              alt={`معاينة كمبيوتر: ${editingBanner.title}`}
+                              className="w-full aspect-[16/9] rounded-md object-contain bg-[#0b347e] border border-slate-200"
+                            />
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold cursor-pointer">
+                              <ImagePlus className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                              <span>
+                                {uploadingBannerSlot === 'desktop'
+                                  ? 'جارٍ المعالجة...'
+                                  : 'رفع صورة كمبيوتر'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                disabled={uploadingBannerSlot !== null}
+                                onChange={handleBannerImage}
+                                className="hidden"
+                              />
+                            </label>
+                            {defaultDesktop && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingBanner((prev) =>
+                                    prev ? { ...prev, imageUrl: defaultDesktop } : prev
+                                  )
+                                }
+                                className="text-[11px] text-[#1D4ED8] underline cursor-pointer"
+                              >
+                                استعادة الافتراضية
+                              </button>
+                            )}
+                            {editingBanner.imageUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingBanner((prev) =>
+                                    prev ? { ...prev, imageUrl: undefined } : prev
+                                  )
+                                }
+                                className="text-[11px] text-[#DC2626] underline cursor-pointer"
+                              >
+                                إزالة
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Mobile image card */}
+                        <div className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                              <Smartphone className="w-4 h-4 text-[#1D4ED8]" />
+                              <span>صورة الموبايل (اختيارية مستقلة)</span>
+                            </span>
+                            <span className="text-[11px] text-slate-500 tabular-nums">
+                              {mobileSize > 0 ? formatBytes(mobileSize) : 'تستخدم صورة الكمبيوتر'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500">
+                            المقاس الموصى به: <strong dir="ltr">1080×810</strong> (<span dir="ltr">4:3</span>) أو <strong dir="ltr">1080×1080</strong> (<span dir="ltr">1:1</span>) — تُعرض كاملة أعلى النص.
+                          </p>
+                          {editingBanner.mobileImageUrl && (
+                            <img
+                              src={editingBanner.mobileImageUrl}
+                              alt={`معاينة موبايل: ${editingBanner.title}`}
+                              className="w-full max-h-40 rounded-md object-contain bg-[#0b347e] border border-slate-200"
+                            />
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold cursor-pointer">
+                              <ImagePlus className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                              <span>
+                                {uploadingBannerSlot === 'mobile'
+                                  ? 'جارٍ المعالجة...'
+                                  : 'رفع صورة موبايل'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                disabled={uploadingBannerSlot !== null}
+                                onChange={handleBannerMobileImage}
+                                className="hidden"
+                              />
+                            </label>
+                            {editingBanner.mobileImageUrl && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingBanner((prev) =>
+                                    prev ? { ...prev, mobileImageUrl: undefined } : prev
+                                  )
+                                }
+                                className="text-[11px] text-[#DC2626] underline cursor-pointer"
+                              >
+                                إزالة صورة الموبايل
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Combined media size meter */}
+                      <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-2 space-y-1">
+                        <div className="flex items-center justify-between text-[11px] font-semibold">
+                          <span className={mediaStatus.ok ? 'text-slate-700' : 'text-[#DC2626]'}>
+                            الحجم الإجمالي لصورتي البانر داخل Firestore
+                          </span>
+                          <span className={`tabular-nums ${mediaStatus.ok ? 'text-slate-600' : 'text-[#DC2626]'}`}>
+                            {formatBytes(mediaStatus.totalChars)} / {formatBytes(850_000)}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                          <div
+                            className={`h-full transition-all ${
+                              !mediaStatus.ok
+                                ? 'bg-[#DC2626]'
+                                : ratioPct >= 80
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-600'
+                            }`}
+                            style={{ width: `${ratioPct}%` }}
+                          />
+                        </div>
+                        {!mediaStatus.ok && mediaStatus.error && (
+                          <p className="text-[11px] text-[#DC2626] font-semibold">{mediaStatus.error}</p>
+                        )}
+                      </div>
+
+                      {/* Independent per-banner display settings */}
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          تخطيط الكمبيوتر
+                        </label>
+                        <select
+                          value={editingBanner.desktopLayout ?? 'overlay-right'}
+                          onChange={(e) =>
+                            setEditingBanner((prev) =>
+                              prev
+                                ? { ...prev, desktopLayout: e.target.value as BannerDesktopLayout }
+                                : prev
+                            )
+                          }
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                        >
+                          <option value="overlay-right">
+                            صورة كاملة والنص في المساحة اليمنى (موصى به)
+                          </option>
+                          <option value="split-right">مقسوم: نص يمين وصورة يسار</option>
+                          <option value="below">صورة كاملة بالأعلى والنص أسفلها</option>
+                          <option value="image-only">صورة فقط بدون نص إضافي</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          تدرّج خلف النص فقط (لا يغطي المنتجات)
+                        </label>
+                        <select
+                          value={editingBanner.overlayMode ?? 'none'}
+                          onChange={(e) =>
+                            setEditingBanner((prev) =>
+                              prev
+                                ? { ...prev, overlayMode: e.target.value as BannerOverlayMode }
+                                : prev
+                            )
+                          }
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                        >
+                          <option value="none">بدون طبقة زرقاء (صورة صافية 100%)</option>
+                          <option value="subtle">تدرّج خفيف خلف النص فقط</option>
+                          <option value="medium">تدرّج متوسط خلف النص فقط</option>
+                          <option value="strong">تدرّج قوي خلف النص فقط</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          محاذاة الصورة
+                        </label>
+                        <select
+                          value={editingBanner.imagePosition ?? 'left'}
+                          onChange={(e) =>
+                            setEditingBanner((prev) =>
+                              prev
+                                ? { ...prev, imagePosition: e.target.value as BannerImagePosition }
+                                : prev
+                            )
+                          }
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                        >
+                          <option value="left">يسار (المنتجات على اليسار والنص يمينًا)</option>
+                          <option value="center">منتصف</option>
+                          <option value="right">يمين</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1">
+                          نسبة عرض الصورة على الموبايل
+                        </label>
+                        <select
+                          value={editingBanner.mobileImageRatio ?? 'auto'}
+                          onChange={(e) =>
+                            setEditingBanner((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    mobileImageRatio: e.target.value as BannerMobileImageRatio,
+                                  }
+                                : prev
+                            )
+                          }
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm"
+                        >
+                          <option value="auto">تلقائي حسب أبعاد الصورة الأصلية (بدون قص)</option>
+                          <option value="4/3">4:3 (متوازن للموبايل)</option>
+                          <option value="1/1">1:1 (مربع)</option>
+                          <option value="16/9">16:9 (عريض)</option>
+                        </select>
+                      </div>
+
+                      <div className="sm:col-span-2 flex flex-wrap gap-5 pt-1">
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(editingBanner.showBrandBadge)}
+                            onChange={(e) =>
+                              setEditingBanner((prev) =>
+                                prev ? { ...prev, showBrandBadge: e.target.checked } : prev
+                              )
+                            }
+                          />
+                          <span>إظهار شارة شعار طابا داخل البانر (يُفضّل إيقافها إذا كان الشعار داخل الصورة)</span>
+                        </label>
+
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={editingBanner.isActive}
+                            onChange={(e) =>
+                              setEditingBanner((prev) =>
+                                prev ? { ...prev, isActive: e.target.checked } : prev
+                              )
+                            }
+                          />
+                          <span>تفعيل ظهور البانر على الموقع</span>
+                        </label>
+                      </div>
+
+                      {/* Live Desktop & Mobile Preview */}
+                      <div className="sm:col-span-2 rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                        <div className="text-xs font-bold text-slate-900">
+                          معاينة فورية (الكمبيوتر والموبايل)
+                        </div>
+                        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+                          {/* Desktop Preview */}
+                          <div className="lg:col-span-8 space-y-1.5">
+                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                              <Monitor className="w-3.5 h-3.5" />
+                              <span>معاينة الكمبيوتر (مقاس مدمج مريح للعرض)</span>
+                            </div>
+                            <div className={`rounded-xl overflow-hidden border border-slate-200 ${previewToneBg}`}>
+                              {previewDesktopImg ? (
+                                previewLayout === 'split-right' ? (
+                                  <div className="grid grid-cols-12 items-stretch">
+                                    <div className="col-span-5 p-3 flex flex-col justify-center text-white text-right">
+                                      {previewShowBadge && (
+                                        <span className="inline-block w-fit px-1.5 py-0.5 mb-1 rounded bg-white text-[#0b347e] text-[9px] font-bold">
+                                          معرض طابا
+                                        </span>
+                                      )}
+                                      <div className="text-xs font-extrabold leading-snug line-clamp-2">
+                                        {editingBanner.title}
+                                      </div>
+                                      <div className="text-[10px] text-white/90 mt-1 line-clamp-2">
+                                        {editingBanner.subtitle}
+                                      </div>
+                                      <span className="mt-2 inline-block w-fit px-2 py-1 rounded bg-[#08265d] border border-white/25 text-[9px] font-bold">
+                                        {editingBanner.ctaText}
+                                      </span>
+                                    </div>
+                                    <div className="col-span-7 h-[155px] flex items-center justify-center overflow-hidden">
+                                      <img
+                                        src={previewDesktopImg}
+                                        alt=""
+                                        className={`w-full h-full object-contain ${previewObjPos}`}
+                                      />
+                                    </div>
+                                  </div>
+                                ) : previewLayout === 'below' ? (
+                                  <div>
+                                    <div className="h-[135px] w-full overflow-hidden flex items-center justify-center">
+                                      <img
+                                        src={previewDesktopImg}
+                                        alt=""
+                                        className={`w-full h-full object-contain ${previewObjPos}`}
+                                      />
+                                    </div>
+                                    <div className="px-3 py-1.5 flex items-center justify-between gap-2 text-white">
+                                      <div className="min-w-0">
+                                        <div className="text-xs font-extrabold truncate">{editingBanner.title}</div>
+                                        <div className="text-[10px] text-white/85 truncate">{editingBanner.subtitle}</div>
+                                      </div>
+                                      <span className="shrink-0 px-2 py-1 rounded bg-[#08265d] border border-white/25 text-[9px] font-bold">
+                                        {editingBanner.ctaText}
+                                      </span>
+                                    </div>
+                                  </div>
+                                ) : previewLayout === 'image-only' ? (
+                                  <div className="h-[165px] w-full overflow-hidden flex items-center justify-center">
+                                    <img
+                                      src={previewDesktopImg}
+                                      alt=""
+                                      className={`w-full h-full object-contain ${previewObjPos}`}
+                                    />
+                                  </div>
+                                ) : (
+                                  <div className="relative h-[165px] w-full overflow-hidden flex items-center justify-center">
+                                    <img
+                                      src={previewDesktopImg}
+                                      alt=""
+                                      className={`w-full h-full object-contain ${previewObjPos}`}
+                                    />
+                                    {previewScrim && (
+                                      <div
+                                        aria-hidden="true"
+                                        className={`absolute inset-y-0 right-0 w-[50%] pointer-events-none ${previewScrim}`}
+                                      />
+                                    )}
+                                    <div className="absolute inset-y-0 right-0 w-[44%] flex flex-col justify-center pr-3 pl-2 text-white text-right">
+                                      {previewShowBadge && (
+                                        <span className="inline-block w-fit px-1.5 py-0.5 mb-1 rounded bg-white text-[#0b347e] text-[9px] font-bold">
+                                          معرض طابا
+                                        </span>
+                                      )}
+                                      <div className="text-xs font-extrabold leading-snug line-clamp-2 drop-shadow-sm">
+                                        {editingBanner.title}
+                                      </div>
+                                      <div className="text-[10px] text-white/90 mt-1 line-clamp-2">
+                                        {editingBanner.subtitle}
+                                      </div>
+                                      <span className="mt-2 inline-block w-fit px-2 py-1 rounded bg-[#0b347e] border border-white/30 text-[9px] font-bold">
+                                        {editingBanner.ctaText}
+                                      </span>
+                                    </div>
+                                  </div>
+                                )
+                              ) : (
+                                <div className="p-4 text-white text-xs font-bold">
+                                  {editingBanner.title}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Mobile Preview */}
+                          <div className="lg:col-span-4 space-y-1.5">
+                            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                              <Smartphone className="w-3.5 h-3.5" />
+                              <span>معاينة الموبايل (صورة ثم صف مدمج)</span>
+                            </div>
+                            <div className={`max-w-[240px] rounded-xl overflow-hidden border border-slate-200 ${previewToneBg}`}>
+                              {previewMobileImg && (
+                                <div className={`w-full overflow-hidden max-h-[120px] flex items-center justify-center ${previewMobileRatioClass}`}>
+                                  <img
+                                    src={previewMobileImg}
+                                    alt=""
+                                    className={`w-full ${
+                                      previewMobileRatioClass
+                                        ? 'h-full object-contain'
+                                        : 'h-auto max-h-[120px] object-contain'
+                                    } block`}
+                                  />
+                                </div>
+                              )}
+                              {previewLayout !== 'image-only' && (
+                                <div className="px-2.5 py-2 text-white text-right space-y-1">
+                                  {previewShowBadge && (
+                                    <span className="inline-block px-1.5 py-0.5 rounded bg-white text-[#0b347e] text-[9px] font-bold">
+                                      معرض طابا
+                                    </span>
+                                  )}
+                                  <div className="text-[11px] font-extrabold leading-snug line-clamp-2">
+                                    {editingBanner.title}
+                                  </div>
+                                  {editingBanner.subtitle && (
+                                    <div className="text-[9px] text-white/90 line-clamp-1">
+                                      {editingBanner.subtitle}
+                                    </div>
+                                  )}
+                                  <div className="pt-0.5 flex items-center justify-between gap-1.5">
+                                    <span className="inline-block px-2 py-0.5 rounded bg-[#08265d] border border-white/25 text-[9px] font-bold">
+                                      {editingBanner.ctaText}
+                                    </span>
+                                    <span className="text-[8px] text-white/75 tabular-nums">● ○ · 1/4 ‹ ›</span>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
 
               <div>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-lg bg-[#1D4ED8] text-white text-xs sm:text-sm font-bold cursor-pointer"
+                  disabled={busyBannerId === editingBanner.id || uploadingBannerSlot !== null}
+                  className="px-5 py-2 rounded-lg bg-[#1D4ED8] disabled:opacity-60 text-white text-xs sm:text-sm font-bold cursor-pointer"
                 >
-                  حفظ التعديلات
+                  {busyBannerId === editingBanner.id ? 'جارٍ الحفظ...' : 'حفظ التعديلات'}
                 </button>
               </div>
             </form>

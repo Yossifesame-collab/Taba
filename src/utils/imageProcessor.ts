@@ -131,10 +131,11 @@ export async function compressImageToWebP(
 export async function compressImageAdaptive(
   file: File,
   maxInlineChars = 280000,
-  initialMaxWidth = 960
+  initialMaxWidth = 960,
+  customAttempts?: Array<{ maxWidth: number; quality: number }>
 ): Promise<CompressedImageResult> {
   const img = await loadImageFromFile(file);
-  const attempts: Array<{ maxWidth: number; quality: number }> = [
+  const attempts: Array<{ maxWidth: number; quality: number }> = customAttempts ?? [
     { maxWidth: initialMaxWidth, quality: 0.82 },
     { maxWidth: 820, quality: 0.74 },
     { maxWidth: 680, quality: 0.66 },
@@ -167,18 +168,51 @@ export function shouldTripStorageCircuitBreaker(err: unknown): boolean {
   );
 }
 
+export interface BannerUploadOptions {
+  variant?: 'desktop' | 'mobile';
+}
+
 export async function uploadImageWithFallback(
   file: File,
-  folder: 'products' | 'banners' | 'branding' | 'missing_requests'
+  folder: 'products' | 'banners' | 'branding' | 'missing_requests',
+  options?: BannerUploadOptions
 ): Promise<UploadedImageResult> {
-  const maxWidth = folder === 'banners' ? 1400 : folder === 'branding' ? 720 : 960;
+  const isBannerMobile = folder === 'banners' && options?.variant === 'mobile';
+  const isBannerDesktop = folder === 'banners' && !isBannerMobile;
+  const maxWidth = isBannerDesktop
+    ? 1672
+    : isBannerMobile
+      ? 1080
+      : folder === 'branding'
+        ? 720
+        : 960;
   const primary = await compressImageToWebP(file, maxWidth, 0.84);
 
   const buildCompactFallback = async (): Promise<UploadedImageResult> => {
+    const inlineLimit = isBannerDesktop ? 420_000 : isBannerMobile ? 300_000 : 280_000;
+    const bannerAttempts = isBannerDesktop
+      ? [
+          { maxWidth: 1672, quality: 0.8 },
+          { maxWidth: 1672, quality: 0.72 },
+          { maxWidth: 1440, quality: 0.72 },
+          { maxWidth: 1280, quality: 0.68 },
+          { maxWidth: 1080, quality: 0.64 },
+          { maxWidth: 820, quality: 0.6 },
+        ]
+      : isBannerMobile
+        ? [
+            { maxWidth: 1080, quality: 0.8 },
+            { maxWidth: 1080, quality: 0.7 },
+            { maxWidth: 960, quality: 0.68 },
+            { maxWidth: 820, quality: 0.64 },
+            { maxWidth: 680, quality: 0.58 },
+          ]
+        : undefined;
+
     const adaptive =
-      primary.dataUrl.length <= 280000
+      primary.dataUrl.length <= inlineLimit
         ? primary
-        : await compressImageAdaptive(file, 280000, 820);
+        : await compressImageAdaptive(file, inlineLimit, isBannerDesktop ? 1672 : isBannerMobile ? 1080 : 820, bannerAttempts);
 
     return {
       url: adaptive.dataUrl,
@@ -264,6 +298,51 @@ export function validateProductMediaSize(
     };
   }
   return { ok: true, totalBytes };
+}
+
+export function isSafeBannerImageUrl(url?: string): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('https://') ||
+    trimmed.startsWith('http://') ||
+    trimmed.startsWith('/assets/') ||
+    trimmed.startsWith('/src/assets/') ||
+    trimmed.startsWith('data:image/')
+  );
+}
+
+export function validateBannerMediaSize(
+  imageUrl?: string,
+  mobileImageUrl?: string,
+  maxSingleChars = 600_000,
+  maxCombinedChars = 850_000
+): { ok: boolean; totalChars: number; error?: string } {
+  const desktopLen = typeof imageUrl === 'string' ? imageUrl.length : 0;
+  const mobileLen = typeof mobileImageUrl === 'string' ? mobileImageUrl.length : 0;
+  if (desktopLen > maxSingleChars) {
+    return {
+      ok: false,
+      totalChars: desktopLen + mobileLen,
+      error: `حجم صورة الكمبيوتر (${formatBytes(desktopLen)}) يتجاوز الحد الآمن للحفظ (${formatBytes(maxSingleChars)}).`,
+    };
+  }
+  if (mobileLen > maxSingleChars) {
+    return {
+      ok: false,
+      totalChars: desktopLen + mobileLen,
+      error: `حجم صورة الموبايل (${formatBytes(mobileLen)}) يتجاوز الحد الآمن للحفظ (${formatBytes(maxSingleChars)}).`,
+    };
+  }
+  if (desktopLen + mobileLen > maxCombinedChars) {
+    return {
+      ok: false,
+      totalChars: desktopLen + mobileLen,
+      error: `الحجم الإجمالي لصورتي الكمبيوتر والموبايل (${formatBytes(desktopLen + mobileLen)}) يتجاوز الحد الآمن للمستند (${formatBytes(maxCombinedChars)}). قلّل حجم إحدى الصورتين أو استخدم ملفات ثابتة داخل public/assets/banners/.`,
+    };
+  }
+  return { ok: true, totalChars: desktopLen + mobileLen };
 }
 
 export function sanitizeImageForFirestore(url?: string): string | undefined {

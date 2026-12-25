@@ -98,6 +98,11 @@ export interface Product {
   createdAt: string;
 }
 
+export type BannerOverlayMode = 'none' | 'subtle' | 'medium' | 'strong';
+export type BannerDesktopLayout = 'overlay-right' | 'split-right' | 'below' | 'image-only';
+export type BannerImagePosition = 'left' | 'center' | 'right';
+export type BannerMobileImageRatio = 'auto' | '4/3' | '1/1' | '16/9';
+
 export interface Banner {
   id: string;
   title: string;
@@ -112,7 +117,13 @@ export interface Banner {
   offerExpiresAt?: string; // Independent 3-day offer expiry
   isActive: boolean;
   themeTone: 'blue' | 'navy' | 'crimson' | 'slate';
-  imageUrl?: string;
+  imageUrl?: string; // Desktop banner image (recommended 1672x941, 16:9)
+  mobileImageUrl?: string; // Optional dedicated mobile image (recommended 1080x810 or 1080x1080)
+  showBrandBadge?: boolean; // Defaults to false when banner has an image (avoids duplicate header logo)
+  overlayMode?: BannerOverlayMode; // Text-side gradient only; defaults to 'none'
+  desktopLayout?: BannerDesktopLayout; // Defaults to 'overlay-right' (text on right blue area)
+  imagePosition?: BannerImagePosition; // Focal point hint when needed
+  mobileImageRatio?: BannerMobileImageRatio; // Defaults to 'auto' to prevent cropping
 }
 
 export interface DeliveryZone {
@@ -170,8 +181,8 @@ export interface Order {
   orderNumber: string;
   customerName: string;
   customerPhone: string;
-  zoneId: string;
-  zoneName: string;
+  zoneId?: string;
+  zoneName?: string;
   addressType?: AddressPlaceType;
   streetName?: string;
   buildingNumber?: string;
@@ -182,7 +193,8 @@ export interface Order {
   landmark: string;
   notes: string;
   couponCode?: string;
-  deliveryFee: number;
+  deliveryFee?: number;
+  deliveryFeeConfirmed?: boolean;
   reviewedDiscount: number;
   reviewedTotal?: number;
   priceReviewedByStaff: boolean;

@@ -189,7 +189,7 @@ export function getMissingStagedProducts<T extends { id: string; name: string }>
  */
 export function computeOrderFingerprint(
   phoneClean: string,
-  zoneId: string,
+  zoneId: string = '',
   items: Array<Pick<OrderItem, 'productId' | 'quantity' | 'selectedSize' | 'productName'>>
 ): string {
   const parts = items

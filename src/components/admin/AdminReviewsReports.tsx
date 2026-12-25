@@ -2,6 +2,12 @@ import React, { useMemo, useState } from 'react';
 import { Check, Download, Star, Users, XCircle } from 'lucide-react';
 import { useTaba } from '../../context/TabaContext';
 import { exportCsvForExcel } from '../../utils/imageProcessor';
+import {
+  ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT,
+  getConfirmedOrderDeliveryFee,
+  isOrderDeliveryFeeConfirmed,
+  UNSPECIFIED_ZONE_REPORT_LABEL,
+} from '../../utils/orderDelivery';
 
 export const AdminReviews: React.FC = () => {
   const { reviews, moderateReview } = useTaba();
@@ -113,20 +119,25 @@ export const AdminReports: React.FC = () => {
     return filteredOrders
       .filter((o) => o.status !== 'ملغي')
       .reduce((sum, ord) => {
-        if (typeof ord.reviewedTotal === 'number') {
+        if (typeof ord.reviewedTotal === 'number' && isOrderDeliveryFeeConfirmed(ord)) {
           return sum + ord.reviewedTotal;
         }
         const itemsSum = ord.items.reduce(
           (s, it) => s + (it.internalUnitPrice ?? 0) * it.quantity,
           0
         );
-        return sum + Math.max(0, itemsSum - (ord.reviewedDiscount ?? 0)) + (ord.deliveryFee ?? 0);
+        return (
+          sum +
+          Math.max(0, itemsSum - (ord.reviewedDiscount ?? 0)) +
+          getConfirmedOrderDeliveryFee(ord)
+        );
       }, 0);
   }, [filteredOrders]);
 
   // Top zones computed directly from filtered orders
   const zoneCounts = filteredOrders.reduce<Record<string, number>>((acc, ord) => {
-    acc[ord.zoneName] = (acc[ord.zoneName] ?? 0) + 1;
+    const key = ord.zoneName?.trim() || UNSPECIFIED_ZONE_REPORT_LABEL;
+    acc[key] = (acc[key] ?? 0) + 1;
     return acc;
   }, {});
   const topZones = Object.entries(zoneCounts).sort((a, b) => b[1] - a[1]);
@@ -170,11 +181,15 @@ export const AdminReports: React.FC = () => {
       new Date(o.createdAt).toLocaleString('ar-EG'),
       o.customerName,
       o.customerPhone,
-      o.zoneName,
+      o.zoneName?.trim() || UNSPECIFIED_ZONE_REPORT_LABEL,
       o.status,
-      String(o.deliveryFee),
+      isOrderDeliveryFeeConfirmed(o)
+        ? String(getConfirmedOrderDeliveryFee(o))
+        : ADMIN_DELIVERY_FEE_UNCONFIRMED_TEXT,
       String(o.reviewedDiscount),
-      o.reviewedTotal !== undefined ? String(o.reviewedTotal) : 'قيد المراجعة',
+      isOrderDeliveryFeeConfirmed(o) && o.reviewedTotal !== undefined
+        ? String(o.reviewedTotal)
+        : 'بانتظار تأكيد التوصيل',
       o.couponCode ?? '',
       o.customerApprovedTotal ? 'نعم' : 'بانتظار الموافقة',
     ]);

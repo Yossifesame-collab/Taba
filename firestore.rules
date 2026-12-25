@@ -218,7 +218,9 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'id', 'title', 'subtitle', 'badgeText', 'ctaText', 'targetCategoryId',
           'sortOrder', 'slideDurationSec', 'isOfferBanner', 'offerStartsAt',
-          'offerExpiresAt', 'isActive', 'themeTone', 'imageUrl'
+          'offerExpiresAt', 'isActive', 'themeTone', 'imageUrl',
+          'mobileImageUrl', 'showBrandBadge', 'overlayMode',
+          'desktopLayout', 'imagePosition', 'mobileImageRatio'
         ])
         && isValidId(data.id)
         && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
@@ -233,7 +235,14 @@ service cloud.firestore {
         && (!('offerExpiresAt' in data) || (data.offerExpiresAt is string && data.offerExpiresAt.size() <= 64))
         && data.isActive is bool
         && data.themeTone in ['blue', 'navy', 'crimson', 'slate']
-        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 600000));
+        && (!('imageUrl' in data) || (data.imageUrl is string && data.imageUrl.size() <= 600000))
+        && (!('mobileImageUrl' in data) || (data.mobileImageUrl is string && data.mobileImageUrl.size() <= 600000))
+        && (!('imageUrl' in data) || !('mobileImageUrl' in data) || (data.imageUrl.size() + data.mobileImageUrl.size() <= 850000))
+        && (!('showBrandBadge' in data) || data.showBrandBadge is bool)
+        && (!('overlayMode' in data) || data.overlayMode in ['none', 'subtle', 'medium', 'strong'])
+        && (!('desktopLayout' in data) || data.desktopLayout in ['overlay-right', 'split-right', 'below', 'image-only'])
+        && (!('imagePosition' in data) || data.imagePosition in ['left', 'center', 'right'])
+        && (!('mobileImageRatio' in data) || data.mobileImageRatio in ['auto', '4/3', '1/1', '16/9']);
     }
 
     function isValidZone(data) {
@@ -488,8 +497,8 @@ service cloud.firestore {
     function isValidOrderBase(data) {
       let k = data.keys();
       return k.hasAll([
-          'id', 'orderNumber', 'customerName', 'customerPhone', 'zoneId', 'zoneName',
-          'detailedAddress', 'landmark', 'notes', 'deliveryFee', 'reviewedDiscount',
+          'id', 'orderNumber', 'customerName', 'customerPhone',
+          'detailedAddress', 'landmark', 'notes', 'reviewedDiscount',
           'priceReviewedByStaff', 'customerApprovedTotal', 'paymentMethod',
           'status', 'items', 'history', 'createdAt', 'serverCreatedAt'
         ])
@@ -497,22 +506,23 @@ service cloud.firestore {
           'id', 'orderNumber', 'customerName', 'customerPhone', 'zoneId', 'zoneName',
           'addressType', 'streetName', 'buildingNumber', 'floorNumber', 'apartmentNumber',
           'locationUrl', 'detailedAddress', 'landmark', 'notes', 'couponCode',
-          'deliveryFee', 'reviewedDiscount', 'reviewedTotal', 'priceReviewedByStaff',
-          'customerApprovedTotal', 'paymentMethod', 'status', 'cancellationReason',
-          'items', 'history', 'createdAt', 'serverCreatedAt', 'idempotencyKey',
-          'stockDeducted', 'requestCounted',
+          'deliveryFee', 'deliveryFeeConfirmed', 'reviewedDiscount', 'reviewedTotal',
+          'priceReviewedByStaff', 'customerApprovedTotal', 'paymentMethod', 'status',
+          'cancellationReason', 'items', 'history', 'createdAt', 'serverCreatedAt',
+          'idempotencyKey', 'stockDeducted', 'requestCounted',
           'trackingKey', 'actionAuthHash', 'customerActionCount', 'lastCustomerActionId'
         ])
         && data.orderNumber is string && data.orderNumber.size() <= 40 && data.orderNumber.matches('^TABA-[0-9]+$')
         && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
         && data.customerPhone is string && data.customerPhone.size() >= 8 && data.customerPhone.size() <= 20 && data.customerPhone.matches('^[0-9+]+$')
-        && isValidId(data.zoneId)
-        && data.zoneName is string && data.zoneName.size() <= 120
+        && (!('zoneId' in data) || isValidId(data.zoneId))
+        && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 120))
         && data.detailedAddress is string && data.detailedAddress.size() >= 3 && data.detailedAddress.size() <= 400
         && data.landmark is string && data.landmark.size() <= 200
         && data.notes is string && data.notes.size() <= 500
         && (!('couponCode' in data) || (data.couponCode is string && data.couponCode.size() >= 2 && data.couponCode.size() <= 40 && data.couponCode.matches('^[A-Z0-9_\\-]+$')))
-        && data.deliveryFee is number && data.deliveryFee >= 0
+        && (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0))
+        && (!('deliveryFeeConfirmed' in data) || data.deliveryFeeConfirmed is bool)
         && data.reviewedDiscount is number && data.reviewedDiscount >= 0
         && (!('reviewedTotal' in data) || (data.reviewedTotal is number && data.reviewedTotal >= 0))
         && data.priceReviewedByStaff is bool
@@ -523,19 +533,33 @@ service cloud.firestore {
         && (!('customerActionCount' in data) || (data.customerActionCount is int && data.customerActionCount >= 0 && data.customerActionCount <= 10));
     }
 
+    function isValidSingleItemConfirmedTotal(data) {
+      let rawSum = (data.items[0].internalUnitPrice * data.items[0].quantity) - data.reviewedDiscount + data.deliveryFee;
+      return data.items.size() != 1
+        || (rawSum <= 0 ? data.reviewedTotal == 0 : math.abs(data.reviewedTotal - rawSum) < 0.02);
+    }
+
+    function isValidOrderDeliveryConsistency(data) {
+      let hasFlag = 'deliveryFeeConfirmed' in data;
+      let isConfirmed = hasFlag && data.deliveryFeeConfirmed == true;
+      let isUnconfirmed = hasFlag && data.deliveryFeeConfirmed == false;
+      let hasFee = 'deliveryFee' in data && data.deliveryFee is number && data.deliveryFee >= 0;
+      let hasTotal = 'reviewedTotal' in data && data.reviewedTotal is number && data.reviewedTotal >= 0;
+      return (!hasFlag)
+        || (isUnconfirmed && !hasTotal)
+        || (isConfirmed && hasFee && hasTotal && data.reviewedTotal >= data.deliveryFee - data.reviewedDiscount && isValidSingleItemConfirmedTotal(data));
+    }
+
     function couponExists(code) {
       return exists(/databases/$(database)/documents/coupons/$(code));
     }
 
-    function isValidGuestOrderCreateInner(data, zone) {
-      return zone.isActive == true
-        && data.zoneName == zone.name
-        && data.deliveryFee == zone.fee;
-    }
-
     function isValidGuestOrderCreate(orderId, data) {
-      let zonePath = /databases/$(database)/documents/zones/$(data.zoneId);
       return data.status == 'طلب جديد'
+        && !('zoneId' in data)
+        && !('zoneName' in data)
+        && (!('deliveryFee' in data) || data.deliveryFee == 0)
+        && ('deliveryFeeConfirmed' in data && data.deliveryFeeConfirmed == false)
         && data.priceReviewedByStaff == false
         && data.customerApprovedTotal == false
         && !('reviewedTotal' in data)
@@ -549,8 +573,6 @@ service cloud.firestore {
         && ('trackingKey' in data) && isValidSha256Hex(data.trackingKey)
         && ('actionAuthHash' in data) && isValidSha256Hex(data.actionAuthHash)
         && guestOrderItemsMatchChunks(data.items, orderId)
-        && exists(zonePath)
-        && isValidGuestOrderCreateInner(data, get(zonePath).data)
         && exists(/databases/$(database)/documents/products/$(data.items[0].productId))
         && (!('couponCode' in data) || couponExists(data.couponCode))
         && existsAfter(/databases/$(database)/documents/order_tracking/$(data.trackingKey));
@@ -559,8 +581,8 @@ service cloud.firestore {
     function isValidOrderTracking(data) {
       let k = data.keys();
       return k.hasAll([
-          'orderId', 'orderNumber', 'customerName', 'zoneName', 'detailedAddress',
-          'landmark', 'notes', 'deliveryFee', 'reviewedDiscount',
+          'orderId', 'orderNumber', 'customerName', 'detailedAddress',
+          'landmark', 'notes', 'reviewedDiscount',
           'priceReviewedByStaff', 'customerApprovedTotal', 'status', 'items', 'history', 'createdAt'
         ])
         && k.hasOnly([
@@ -573,11 +595,11 @@ service cloud.firestore {
         && isValidId(data.orderId)
         && data.orderNumber is string && data.orderNumber.size() <= 40 && data.orderNumber.matches('^TABA-[0-9]+$')
         && data.customerName is string && data.customerName.size() >= 2 && data.customerName.size() <= 120
-        && data.zoneName is string && data.zoneName.size() <= 120
+        && (!('zoneName' in data) || (data.zoneName is string && data.zoneName.size() <= 120))
         && data.detailedAddress is string && data.detailedAddress.size() >= 3 && data.detailedAddress.size() <= 400
         && data.landmark is string && data.landmark.size() <= 200
         && data.notes is string && data.notes.size() <= 500
-        && data.deliveryFee is number && data.deliveryFee >= 0
+        && (!('deliveryFee' in data) || (data.deliveryFee is number && data.deliveryFee >= 0))
         && data.reviewedDiscount is number && data.reviewedDiscount >= 0
         && (!('reviewedTotal' in data) || (data.reviewedTotal is number && data.reviewedTotal >= 0))
         && data.priceReviewedByStaff is bool
@@ -595,11 +617,11 @@ service cloud.firestore {
         && track.orderId == ord.id
         && track.orderNumber == ord.orderNumber
         && track.customerName == ord.customerName
-        && track.zoneName == ord.zoneName
+        && !('zoneName' in track)
+        && !('deliveryFee' in track)
         && track.detailedAddress == ord.detailedAddress
         && track.landmark == ord.landmark
         && track.notes == ord.notes
-        && track.deliveryFee == ord.deliveryFee
         && track.reviewedDiscount == ord.reviewedDiscount
         && track.priceReviewedByStaff == ord.priceReviewedByStaff
         && track.customerApprovedTotal == ord.customerApprovedTotal
@@ -1047,6 +1069,7 @@ service cloud.firestore {
       allow list: if hasAnyPerm3('manageOrders', 'viewReports', 'manageDelivery');
       allow create: if isValidId(orderId)
         && isValidOrderBase(incoming())
+        && isValidOrderDeliveryConsistency(incoming())
         && incoming().id == orderId
         && incoming().serverCreatedAt == request.time
         && isValidOrderHistory(incoming().history)
@@ -1056,6 +1079,7 @@ service cloud.firestore {
         );
       allow update: if isValidId(orderId)
         && isValidOrderBase(incoming())
+        && isValidOrderDeliveryConsistency(incoming())
         && incoming().id == orderId
         && incoming().orderNumber == existing().orderNumber
         && isValidOrderItems(incoming().items, false, false)
@@ -1110,6 +1134,8 @@ service cloud.firestore {
       allow list: if false;
       allow create: if isValidId(trackingId)
         && isValidOrderTracking(incoming())
+        && !('zoneName' in incoming())
+        && !('deliveryFee' in incoming())
         && incoming().updatedAt == request.time
         && isValidOrderHistory(incoming().history)
         && (
@@ -1122,6 +1148,8 @@ service cloud.firestore {
         );
       allow update: if isValidId(trackingId)
         && isValidOrderTracking(incoming())
+        && (!('zoneName' in incoming()) || ('zoneName' in existing() && incoming().zoneName == existing().zoneName))
+        && (!('deliveryFee' in incoming()) || ('deliveryFee' in existing() && incoming().deliveryFee == existing().deliveryFee))
         && incoming().orderId == existing().orderId
         && incoming().orderNumber == existing().orderNumber
         && incoming().updatedAt == request.time

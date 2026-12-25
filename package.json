@@ -8,7 +8,8 @@
     "npm": ">=10.0.0"
   },
   "scripts": {
-    "dev": "vite --port=3000 --host=0.0.0.0",
+    "dev": "tsx server.ts",
+    "start": "node server.ts",
     "dev:test": "node scripts/run-vite-target.mjs taba-test --port=3000 --host=0.0.0.0",
     "dev:prod": "node scripts/run-vite-target.mjs prod --port=3000 --host=0.0.0.0",
     "build": "vite build",
@@ -32,6 +33,7 @@
     "firebase": "^13.5.1",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "mysql2": "^3.27.0",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "^8.3.0"

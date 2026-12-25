@@ -1,4 +1,5 @@
 import { BusinessHoursConfig, Order } from '../types/taba';
+import { isOrderDeliveryFeeConfirmed } from './orderDelivery';
 
 export const TABA_WHATSAPP_LOCAL = '01092094458';
 export const TABA_WHATSAPP_INTL = '201092094458';
@@ -171,14 +172,13 @@ export function buildOrderTotalInquiryWhatsAppUrl(
     `كود الاستفسار / رقم الطلب: ${order.orderNumber}`,
     `الاسم: ${order.customerName}`,
     `رقم الهاتف: ${order.customerPhone}`,
-    `منطقة التوصيل: ${order.zoneName}`,
     `العنوان: ${order.detailedAddress}`,
     order.couponCode ? `كوبون الخصم المسجل: ${order.couponCode}` : '',
     '',
     'الأصناف المطلوبة:',
     itemsSummary,
     '',
-    'برجاء مراجعة التوفر وإبلاغي بالسعر التوتال النهائي وموعد التوصيل.',
+    'برجاء مراجعة التوفر وإبلاغي بتفاصيل الطلب وموعد التوصيل.',
     ...(status.isOutsideHours ? ['', status.outsideHoursNoticeText] : []),
   ].filter((line) => line !== undefined);
 
@@ -191,6 +191,14 @@ export function buildStaffOrderUpdateWhatsAppUrl(order: Order): string {
   const itemsSummary = order.items
     .map((item) => `- ${item.productName} × ${item.quantity}`)
     .join('\n');
+  const feeConfirmed = isOrderDeliveryFeeConfirmed(order);
+
+  const totalLine =
+    feeConfirmed && order.reviewedTotal !== undefined
+      ? `الإجمالي النهائي بعد مراجعة الأسعار والتوصيل${
+          order.reviewedDiscount > 0 ? ` وخصم (${order.reviewedDiscount} ج.م)` : ''
+        }: ${order.reviewedTotal} ج.م`
+      : 'سيتم التواصل معك هاتفيًا لتأكيد تفاصيل الطلب وإبلاغك بتكلفة التوصيل الفعلية قبل إتمام عملية التوصيل.';
 
   const lines = [
     `مرحبًا ${order.customerName}، معك فريق معرض طابا بخصوص طلبك رقم ${order.orderNumber}`,
@@ -200,11 +208,7 @@ export function buildStaffOrderUpdateWhatsAppUrl(order: Order): string {
     'المنتجات:',
     itemsSummary,
     '',
-    order.reviewedTotal !== undefined
-      ? `الإجمالي النهائي بعد مراجعة الأسعار والتوصيل${
-          order.reviewedDiscount > 0 ? ` وخصم (${order.reviewedDiscount} ج.م)` : ''
-        }: ${order.reviewedTotal} ج.م`
-      : 'جاري مراجعة الأسعار النهائية والتوصيل وسنوافيك بالإجمالي لتأكيد الطلب.',
+    totalLine,
     '',
     'يرجى الرد بالموافقة لإتمام التجهيز والشحن. شكرًا لاختيارك معرض طابا.',
   ];
@@ -238,7 +242,7 @@ export function buildQuickWhatsAppProductOrderUrl(
 
 export function buildQuickWhatsAppCartOrderUrl(
   items: Array<{ productName: string; quantity: number }>,
-  zoneName?: string,
+  _zoneName?: string,
   storePhone: string = TABA_WHATSAPP_LOCAL,
   businessHours?: BusinessHoursConfig
 ): string {
@@ -249,8 +253,7 @@ export function buildQuickWhatsAppCartOrderUrl(
     '',
     summary,
     '',
-    zoneName ? `منطقة التوصيل المفضلة: ${zoneName}` : '',
-    'برجاء مراجعة السعر التوتال وتأكيد موعد التوصيل.',
+    'برجاء مراجعة توفر الأصناف وتأكيد تفاصيل الطلب والتوصيل.',
     ...(status.isOutsideHours ? ['', status.outsideHoursNoticeText] : []),
   ].filter((l) => l !== '');
 
